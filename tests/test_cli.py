@@ -106,7 +106,8 @@ def test_init_system_pins_your_own_claude_code_not_this_environments(run, projec
     mine = fake_system_claude(run.tmp / "my-tools")
     out = run.ailoop("init", project, "--claude", "system", PATH=path_with(mine.parent))
     assert out.returncode == 0, out.stdout
-    assert claude.load_loop_config(project)["claude_cmd"] == [str(mine)]
+    pinned = claude.load_loop_config(project)["claude_cmd"]
+    assert len(pinned) == 1 and Path(pinned[0]) == mine   # Windows may report claude.CMD
 
 
 def test_init_system_stops_when_there_is_no_claude_code_of_your_own(run, project):
