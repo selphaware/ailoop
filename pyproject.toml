@@ -35,6 +35,9 @@ browser = ["playwright>=1.40"]
 
 [project.scripts]
 ailoop = "ailoop.cli:main"
+# Runs the bundled Claude Code, unmodified: with the venv active, `claude` is the
+# Claude Code the loop uses (sign in with /login).
+claude = "ailoop.claude:main"
 
 [project.urls]
 Homepage = "https://github.com/selphaware/ailoop"

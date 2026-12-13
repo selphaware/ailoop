@@ -1,5 +1,9 @@
-"""The Anthropic API key: stored in the operating system's password store,
-handed to Claude Code through its apiKeyHelper setting.
+"""Credentials. Two ways to sign the loop in:
+
+- A Claude plan: Claude Code's own sign-in (`claude`, then /login). It goes
+  through Anthropic's flow and Claude Code keeps it; ailoop never sees it.
+- An Anthropic API key, below: stored in the operating system's password
+  store, handed to Claude Code through its apiKeyHelper setting.
 
 The key is never written to a project file, an environment variable or a log.
 Claude Code runs `<python> -m ailoop.keyhelper` when it needs the key; that
@@ -62,9 +66,11 @@ def _keyring():
 
     backend = keyring.get_keyring()
     if isinstance(backend, fail.Keyring):
-        raise AuthProblem("this machine has no password store that Python's keyring can use. "
-                          "Use the ANTHROPIC_API_KEY environment variable, or a cloud provider, "
-                          "instead (see the README).")
+        raise AuthProblem(
+            "this machine has no password store that Python's keyring can use (usual on WSL "
+            "and servers), so the key cannot be stored. Either sign in with your Claude plan: "
+            "run `claude`, type /login, then /exit. Or give Claude Code the key for this "
+            "terminal session only: read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY")
     return keyring
 
 
@@ -211,7 +217,7 @@ def credential_sources(project: Path, env=None) -> list[Source]:
             found.append(Source("apiKeyHelper", f"a helper ailoop did not set ({where})"))
     if env.get("CLAUDE_CODE_OAUTH_TOKEN"):
         found.append(Source("CLAUDE_CODE_OAUTH_TOKEN",
-                            "a Claude plan token; ailoop does not support Claude plan sign-in"))
+                            "environment variable: a Claude plan token"))
     return found
 
 
@@ -219,8 +225,9 @@ def describe(project: Path, env=None) -> list[str]:
     """Human-readable lines: what is in use, and what it overrides."""
     found = credential_sources(project, env)
     if not found:
-        return ["In use: nothing ailoop can see. Claude Code may still have its own sign-in; "
-                "ailoop supports an API key (ailoop key set) or a cloud provider."]
+        return ["In use: Claude Code's own sign-in, if it has one (ailoop cannot see it).",
+                "  To use your Claude plan, sign in once: run `claude`, type /login, then /exit.",
+                "  To use an API key instead: ailoop key set"]
     lines = [f"In use: {found[0].name} ({found[0].detail})"]
     for other in found[1:]:
         lines.append(f"  Ignored while that is set: {other.name} ({other.detail})")

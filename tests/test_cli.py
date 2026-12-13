@@ -1,8 +1,12 @@
 """The ailoop command line, run as a subprocess against the installed package."""
+import importlib.metadata
 import json
+import os
 import shlex
+import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -72,14 +76,73 @@ def test_init_installs_the_kit_and_pins_the_bundled_claude_code(project):
     assert ".claude/settings.local.json" in (project / ".gitignore").read_text(encoding="utf-8")
 
 
+def fake_system_claude(folder: Path) -> Path:
+    """A separately installed `claude` (never run) in its own folder."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        exe = folder / "claude.cmd"
+        exe.write_text("@echo off\r\n", encoding="utf-8")
+    else:
+        exe = folder / "claude"
+        exe.write_text("#!/bin/sh\n", encoding="utf-8")
+        exe.chmod(0o755)
+    return exe
+
+
+def path_with(*folders) -> str:
+    return os.pathsep.join([sysconfig.get_path("scripts"), *map(str, folders),
+                            os.environ.get("PATH", "")])
+
+
 def test_init_again_keeps_a_chosen_claude_code(run, project):
     kit.set_claude_cmd(project, ["C:/tools/claude.exe"])
     assert run.ailoop("init", project).returncode == 0
     assert claude.load_loop_config(project)["claude_cmd"] == ["C:/tools/claude.exe"]
-    assert run.ailoop("init", project, "--claude", "system").returncode == 0
-    assert claude.load_loop_config(project)["claude_cmd"] is None
     assert run.ailoop("init", project, "--claude", "bundled").returncode == 0
     assert claude.load_loop_config(project)["claude_cmd"] == [str(claude.bundled_claude())]
+
+
+def test_init_system_pins_your_own_claude_code_not_this_environments(run, project):
+    mine = fake_system_claude(run.tmp / "my-tools")
+    out = run.ailoop("init", project, "--claude", "system", PATH=path_with(mine.parent))
+    assert out.returncode == 0, out.stdout
+    assert claude.load_loop_config(project)["claude_cmd"] == [str(mine)]
+
+
+def test_init_system_stops_when_there_is_no_claude_code_of_your_own(run, project):
+    out = run.ailoop("init", project, "--claude", "system",
+                     PATH=os.pathsep.join([sysconfig.get_path("scripts"), str(run.tmp)]))
+    assert out.returncode == 3 and "no separately installed Claude Code" in out.stdout
+
+
+# ------------------------------------------------------- the claude command --
+
+def test_installing_ailoop_gives_you_a_claude_command():
+    scripts = [ep for ep in importlib.metadata.entry_points(group="console_scripts")
+               if ep.name == "claude" and ep.value == "ailoop.claude:main"]
+    assert scripts, "the claude entry point is missing from the installed package"
+    assert shutil.which("claude", path=sysconfig.get_path("scripts"))
+
+
+def test_claude_runs_the_bundled_copy_with_your_arguments(monkeypatch):
+    calls = []
+    monkeypatch.setattr(claude, "_run", lambda argv: calls.append(argv) or 0)
+    assert claude.main(["auth", "login"]) == 0
+    assert calls == [[str(claude.bundled_claude()), "auth", "login"]]
+
+
+def test_claude_says_so_when_the_bundled_copy_is_missing(monkeypatch, capsys):
+    monkeypatch.setattr(claude, "bundled_claude", lambda: None)
+    assert claude.main([]) == 127
+    assert "Reinstall ailoop" in capsys.readouterr().err
+
+
+def test_system_claude_skips_this_environments_own_claude(run, monkeypatch):
+    mine = fake_system_claude(run.tmp / "elsewhere")
+    monkeypatch.setenv("PATH", os.pathsep.join([sysconfig.get_path("scripts"), str(mine.parent)]))
+    assert claude.system_claude() == mine
+    monkeypatch.setenv("PATH", sysconfig.get_path("scripts"))
+    assert claude.system_claude() is None
 
 
 def test_the_installed_guard_stops_agents_running_ailoop(run, project):
@@ -181,6 +244,20 @@ def test_key_set_refuses_bad_keys(run, project, bad, why):
     out = run.ailoop("key", "set", project, stdin=bad)
     assert out.returncode == 3 and why in out.stdout
     assert run.stored() == {} and not (project / ".claude/settings.local.json").exists()
+
+
+def test_key_set_without_a_password_store_points_to_the_other_ways(run, project):
+    out = run.ailoop("key", "set", project, stdin=KEY,
+                     PYTHON_KEYRING_BACKEND="keyring.backends.fail.Keyring")
+    assert out.returncode == 3 and "no password store" in out.stdout
+    assert "/login" in out.stdout and "read -rs ANTHROPIC_API_KEY" in out.stdout
+    assert not (project / ".claude/settings.local.json").exists()
+
+
+def test_status_with_nothing_set_explains_both_ways_to_sign_in(run, project):
+    out = run.ailoop("key", "status", project)
+    assert "Claude Code's own sign-in" in out.stdout
+    assert "/login" in out.stdout and "ailoop key set" in out.stdout
 
 
 def test_key_set_needs_the_kit(run):

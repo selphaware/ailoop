@@ -66,9 +66,20 @@ def cmd_init(args) -> int:
     if problem:
         raise Problem(problem)
     bundled = claude.bundled_claude()
-    if args.claude == "bundled" and bundled is None:
-        raise Problem("the Claude Code that claude-agent-sdk bundles is not in this "
-                      "installation. Reinstall ailoop, or use --claude system.")
+    if args.claude == "system":
+        found = claude.system_claude()
+        if found is None:
+            raise Problem("no separately installed Claude Code was found on PATH (this "
+                          "environment's own `claude` runs the bundled copy, so it does not "
+                          "count). Install Claude Code, or leave out --claude system.")
+        pin, always = [str(found)], True
+    elif args.claude == "bundled":
+        if bundled is None:
+            raise Problem("the Claude Code that claude-agent-sdk bundles is not in this "
+                          "installation. Reinstall ailoop, or use --claude system.")
+        pin, always = [str(bundled)], True
+    else:
+        pin, always = ([str(bundled)] if bundled else None), False
 
     print(f"Installing the loop kit into {project}")
     print(f"Kit: {kit.kit_label()}")
@@ -79,7 +90,7 @@ def cmd_init(args) -> int:
     if str(project).startswith("\\\\"):
         print(f"WARNING: {project} is a network (UNC) path. Use a local disk.")
 
-    say("  " + a for a in kit.install(project, sys.executable, args.claude, bundled))
+    say("  " + a for a in kit.install(project, sys.executable, pin, always))
 
     for module, why in (("pytest", "required"), ("playwright", "needed only if the gate drives a browser")):
         probe = subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True)
@@ -87,7 +98,8 @@ def cmd_init(args) -> int:
             print(f"  NOTE: '{module}' is not installed in this interpreter ({why}).")
 
     print("\nNext:")
-    print("  1. ailoop key set            (or set up a cloud provider: see the README)")
+    print("  1. Sign in, once per machine: run `claude`, type /login, then /exit")
+    print("     (your Claude plan), or store an API key: ailoop key set")
     print("  2. ailoop new                (the interview that writes BOOTSTRAP.md)")
     print("  3. commit                    (the kit and the brief are your baseline)")
     print("  4. ailoop doctor --live      (once per machine: one tiny real call)")
@@ -266,7 +278,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("project", nargs="?", default=".")
     p.add_argument("--claude", choices=["bundled", "system"],
                    help="which Claude Code the driver uses: the one bundled with ailoop "
-                        "(the default on a first install) or `claude` on PATH")
+                        "(the default on a first install), or one you installed separately "
+                        "and have on PATH")
 
     p = sub.add_parser("new", help="write BOOTSTRAP.md, by interview (default) or from the template")
     p.add_argument("project", nargs="?", default=".")

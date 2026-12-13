@@ -21,12 +21,14 @@ package makes it one `pip install`:
 
 - Python 3.10 or newer, and a virtual environment for each project.
 - git. The driver insists on a committed baseline before an unattended run.
-- One credential for Claude Code, either:
-  - an **Anthropic API key** from the [Claude Console](https://platform.claude.com), or
+- A way for Claude Code to sign in, one of:
+  - your **Claude plan** (Pro, Max and so on), signed in through Claude
+    Code's own `/login`;
+  - an **Anthropic API key** from the [Claude Console](https://platform.claude.com);
   - a **cloud provider**: Amazon Bedrock, Google Cloud or Microsoft Foundry.
 
-Claude plan sign-in (Pro, Max) is not supported: Anthropic asks tools built
-on the Agent SDK to use API keys or a cloud provider.
+Claude Code itself comes with ailoop: nothing else to install. See
+[Signing in](#signing-in) for how to choose.
 
 ## Quick start (Windows, PowerShell)
 
@@ -37,9 +39,10 @@ python -m venv A:\envs\myproject
 A:\envs\myproject\Scripts\Activate.ps1
 python -m pip install ailoop          # add ailoop[browser] if the gate drives a browser
 
-# 2. Install the kit, store your key, write the brief
+# 2. Install the kit, sign in, write the brief
 ailoop init .
-ailoop key set
+claude                                # once per machine: type /login, sign in, then /exit
+                                      #   (or, with an API key: ailoop key set)
 ailoop new                            # an interview that ends by writing BOOTSTRAP.md
 
 # 3. Commit, check, then run the loop
@@ -62,7 +65,8 @@ slashes.
 
 | Command | What it does |
 |---|---|
-| `ailoop init [DIR]` | Installs or upgrades the kit in a project, pins the current interpreter into the hooks, and points the driver at the bundled Claude Code. Safe to re-run. `--claude system` uses `claude` on your PATH instead. |
+| `claude` | Claude Code itself: the copy bundled with ailoop, run unchanged with your arguments. With the venv active, it is the Claude Code the loop uses. |
+| `ailoop init [DIR]` | Installs or upgrades the kit in a project, pins the current interpreter into the hooks, and points the driver at the bundled Claude Code. Safe to re-run. `--claude system` uses a Claude Code you installed separately (found on PATH) instead. |
 | `ailoop new [DIR]` | Starts an interview with Claude Code that ends by writing `BOOTSTRAP.md`. `--kind ml` for modelling tools, `--template` to copy the blank template instead. |
 | `ailoop key set\|status\|clear [DIR]` | Stores your API key in the operating system's password store and points this project's Claude Code at it. `status` shows which credential Claude Code will use here. |
 | `ailoop doctor [DIR]` | Checks the installation, the Claude Code version and the credential, then runs the kit's own `doctor`. `--live` adds one tiny real call. |
@@ -70,9 +74,24 @@ slashes.
 Run `ailoop` from the project's own virtual environment. `init` pins
 whichever Python runs it, and refuses the Microsoft Store stub and pipx.
 
-## Your API key
+## Signing in
 
-`ailoop key set` asks for the key without showing it, saves it in Windows
+| | Claude plan | API key |
+|---|---|---|
+| How | `claude`, then `/login`, once per machine | `ailoop key set` |
+| Cost | Inside your plan | Pay per use from Console credit |
+| Limit | Your plan's usage limits | A workspace spend limit you set |
+| Best for | Trying ailoop; small builds | Long unattended builds |
+
+**With your Claude plan.** With the venv active, run `claude`, type
+`/login`, choose your Claude account, approve in the browser, then `/exit`.
+That is Claude Code's own sign-in: Anthropic's flow, kept by Claude Code.
+ailoop never sees or stores it, and has no login of its own. Plan usage
+limits assume ordinary, individual use, so a long unattended build can reach
+them part-way and stop. On WSL, sign in inside WSL even if Claude Code is
+signed in on Windows: they are separate.
+
+**With an API key.** `ailoop key set` asks for the key without showing it, saves it in Windows
 Credential Manager, the macOS Keychain or the Linux Secret Service, and adds
 one line to the project's `.claude/settings.local.json`:
 
@@ -91,9 +110,12 @@ Things worth knowing:
   Console, create a workspace for ailoop, set a monthly spend limit on it,
   and create the key there. That limit is the one hard cap: the driver's
   budgets are Claude Code's own estimates.
-- **An environment variable wins.** Claude Code uses `ANTHROPIC_API_KEY`
-  ahead of the stored key, and a cloud provider ahead of both.
+- **A key wins over a plan.** Claude Code uses a cloud provider first, then
+  `ANTHROPIC_API_KEY`, then the stored key, and your plan sign-in last.
   `ailoop key status` says which one is in use.
+- **No password store?** WSL and servers often have none, so
+  `ailoop key set` stops. Sign in with your plan instead, or set the key for
+  one terminal session: `read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY`.
 - **`ANTHROPIC_API_KEY` still works**, but every program can read it, the
   agents included, and typing it on a PowerShell command line saves it in
   PowerShell's history.
@@ -130,6 +152,9 @@ The tests here run the installed package against throwaway projects: install,
 re-install, the guard, the interview launch, key storage and the helper,
 credential reporting and doctor. They use a stand-in for `claude`. CI also
 runs the kit's own suite against the shipped copy.
+
+Checked on a real machine (WSL, Python 3.12): the bundled Claude Code runs,
+and `ailoop doctor` passes up to the live call.
 
 Not yet proven, so check these on your machine before you rely on them:
 

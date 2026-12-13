@@ -101,24 +101,22 @@ def set_claude_cmd(project: Path, value) -> bool:
     return True
 
 
-def install(project: Path, python: str, claude_choice: str | None,
-            bundled: Path | None) -> list[str]:
+def install(project: Path, python: str, claude_cmd: list[str] | None,
+            always: bool) -> list[str]:
     """Install or upgrade the kit in ``project``. Returns the actions taken.
 
-    claude_choice: None (pin the bundled Claude Code on a first install only),
-    "bundled" (pin it now) or "system" (use `claude` from PATH).
+    claude_cmd is the Claude Code command to set in loop/loop.json (None leaves
+    it). With always=False it is set on a first install only, so re-running
+    `ailoop init` keeps whatever the project already uses.
     """
     project.mkdir(parents=True, exist_ok=True)
     actions = _installer().install(project, python, quiet=True)
     actions += copy_briefs(project)
 
     fresh = any(a.startswith("installed loop/loop.json") for a in actions)
-    if claude_choice == "system":
-        if set_claude_cmd(project, None):
-            actions.append("set       loop/loop.json claude_cmd -> `claude` on PATH")
-    elif bundled is not None and (claude_choice == "bundled" or fresh):
-        if set_claude_cmd(project, [str(bundled)]):
-            actions.append("set       loop/loop.json claude_cmd -> the bundled Claude Code")
+    if claude_cmd and (always or fresh):
+        if set_claude_cmd(project, claude_cmd):
+            actions.append(f"set       loop/loop.json claude_cmd -> {claude_cmd[0]}")
 
     if installed_version(project) != version_text():
         (project / VERSION_FILE).write_text(version_text(), encoding="utf-8")
