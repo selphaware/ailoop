@@ -33,30 +33,41 @@ Claude Code itself comes with ailoop: nothing else to install. See
 ## Quick start (Windows, PowerShell)
 
 ```powershell
-# 1. A project folder under git, and a virtual environment for it
-cd D:\sandbox\myproject
+# 1. A project folder, and a virtual environment for it
+mkdir D:\sandbox\myproject; cd D:\sandbox\myproject
 python -m venv A:\envs\myproject
 A:\envs\myproject\Scripts\Activate.ps1
 python -m pip install ailoop          # add ailoop[browser] if the gate drives a browser
 
-# 2. Install the kit, sign in, write the brief
-ailoop init .
-claude                                # once per machine: type /login, sign in, then /exit
+# 2. Sign in, once per machine
+claude                                # type /login, sign in, then /exit
                                       #   (or, with an API key: ailoop key set)
-ailoop new                            # an interview that ends by writing BOOTSTRAP.md
 
-# 3. Commit, check, then run the loop
-git add -A; git commit -m "Add loop kit and bootstrap"
-ailoop doctor --live                  # once per machine: one tiny real call
-python loop\run_loop.py harness       # interactive: you and the strongest model design the gate
-python loop\run_loop.py go            # unattended: tests -> build -> review
+# 3. Go
+ailoop start
 ```
 
-From step 3 on, everything is the kit's own driver, exactly as
+`ailoop start` takes the project through the whole loop, one step at a time:
+
+1. **Set up**: a git repository, the kit, and the doctor's checks.
+2. **Write the brief**: an interview right there in the terminal. You pick the
+   model (Fable is recommended) and answer its questions; Claude Code writes
+   `BOOTSTRAP.md`.
+3. **Commit the brief.**
+4. **Design the judge**: the harness stage, a Claude Code session on Fable that
+   builds the gate, the spec and the plans. You answer it there and `/exit`
+   when it has finished.
+5. **Check the judge**: the failure-mode matrix, the routing and the doctor,
+   then the live-fire test in a plain Claude Code session.
+6. **Commit the judge.**
+7. **Build**: tests, build and review, unattended, once you say yes to the
+   budget. Then commit the result.
+
+It stops at every checkpoint, and asks before anything that changes git or
+spends money. Run it again at any point: it works out where the project is
+and carries on. Each stage is still the kit's own driver, exactly as
 [SETUP-GUIDE.md](https://github.com/selphaware/ailoop-engineering/blob/main/SETUP-GUIDE.md)
-describes: review the harness, run the live-fire test, commit, then let the
-build run. The driver stops for you when a task fails on every tier and at
-the final review.
+describes, and you can run any step by hand (see Commands).
 
 macOS and Linux are the same, with `source <venv>/bin/activate` and forward
 slashes.
@@ -65,9 +76,10 @@ slashes.
 
 | Command | What it does |
 |---|---|
+| `ailoop start [DIR]` | The whole loop, one checkpoint at a time (above). `--model` and `--effort` choose the interview's model without the menu. |
 | `claude` | Claude Code itself: the copy bundled with ailoop, run unchanged with your arguments. With the venv active, it is the Claude Code the loop uses. |
 | `ailoop init [DIR]` | Installs or upgrades the kit in a project, pins the current interpreter into the hooks, and points the driver at the bundled Claude Code. Safe to re-run. `--claude system` uses a Claude Code you installed separately (found on PATH) instead. |
-| `ailoop new [DIR]` | Starts an interview with Claude Code, on Opus at high effort, that ends by writing `BOOTSTRAP.md`. `--model` and `--effort` change that; the loop's own stages keep the routing in `loop/loop.json`. `--kind ml` for modelling tools, `--template` to copy the blank template instead. |
+| `ailoop new [DIR]` | Just the interview that writes `BOOTSTRAP.md`, held in the terminal: you choose the model (Fable recommended), answer, and Claude Code writes the file. `--chat` holds it inside a Claude Code session instead, `--template` copies the blank template, `--kind ml` is for modelling tools, and `--model` / `--effort` skip the menu. The loop's own stages keep their routing in `loop/loop.json`. |
 | `ailoop key set\|status\|clear [DIR]` | Stores your API key in the operating system's password store and points this project's Claude Code at it. `status` shows which credential Claude Code will use here. |
 | `ailoop doctor [DIR]` | Checks the installation, the Claude Code version and the credential, then runs the kit's own `doctor`. `--live` adds one tiny real call. |
 
@@ -149,9 +161,11 @@ All of these sit under paths the kit already locks against agents.
 ## What is tested, and what is not yet
 
 The tests here run the installed package against throwaway projects: install,
-re-install, the guard, the interview launch, key storage and the helper,
-credential reporting and doctor. They use a stand-in for `claude`. CI also
-runs the kit's own suite against the shipped copy.
+re-install, the guard, the interview, key storage and the helper, credential
+reporting and doctor. One test runs `ailoop start` from an empty folder to a
+reviewed build, with real git and the kit's real driver, and the kit's
+scripted stand-in playing Claude Code at every stage. CI also runs the kit's
+own suite against the shipped copy, on Windows, macOS and Linux.
 
 Checked on a real machine (WSL, Python 3.12, signed in with a Claude plan):
 the bundled Claude Code runs unattended (`ailoop doctor --live` passes) and
@@ -159,9 +173,11 @@ interactively (`ailoop new` opens the interview).
 
 Not yet proven, so check these on your machine before you rely on them:
 
-1. An API key through `apiKeyHelper` inside Claude Code: run
+1. The terminal interview (`ailoop new`, or step 2 of `ailoop start`) with
+   the real Claude Code. It resumes one session per answer with `--resume`.
+2. An API key through `apiKeyHelper` inside Claude Code: run
    `ailoop doctor --live` once after `ailoop key set`.
-2. The live-fire test in the setup guide, as always.
+3. The live-fire test in step 5, as always.
 
 ## Versions
 

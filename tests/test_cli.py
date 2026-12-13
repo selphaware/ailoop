@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 import ailoop
-from ailoop import auth, claude, cli, kit
+from ailoop import auth, claude, cli, interview, kit
 from ailoop._kitref import KIT_REF
 
 REPO = Path(__file__).resolve().parents[1]
@@ -176,45 +176,108 @@ def test_new_needs_the_kit(run):
     assert out.returncode == 3 and "ailoop init" in out.stdout
 
 
-def test_new_interviews_on_opus_in_the_harness_stage(run, project):
+def test_the_model_menu_recommends_fable(monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    assert interview.choose_model() == ("fable", "xhigh")
+    shown = capsys.readouterr().out
+    assert "1) Fable" in shown and "Recommended" in shown
+    monkeypatch.setattr("builtins.input", lambda prompt="": "2")
+    assert interview.choose_model() == ("opus", "high")
+    assert interview.choose_model("sonnet") == ("sonnet", "medium")
+    assert interview.choose_model("opus", "max") == ("opus", "max")
+
+
+def test_new_chat_holds_the_interview_inside_claude_code(run, project):
     record = run.tmp / "record.json"
-    out = run.ailoop("new", project, "--kind", "ml", LOOP_CLAUDE_CMD=run.fake_claude(),
-                     AILOOP_TEST_RECORD=record, AILOOP_TEST_WRITE_BOOTSTRAP=1)
+    out = run.ailoop("new", project, "--kind", "ml", "--chat", "--model", "opus",
+                     LOOP_CLAUDE_CMD=run.fake_claude(), AILOOP_TEST_RECORD=record,
+                     AILOOP_TEST_WRITE_BOOTSTRAP=1)
     assert out.returncode == 0, out.stdout
     call = json.loads(record.read_text(encoding="utf-8"))
     argv = call["argv"]
     assert argv[argv.index("--model") + 1] == "opus"
     assert argv[argv.index("--effort") + 1] == "high"
-    assert claude.load_loop_config(project)["roles"]["harness"]["model"] == "fable"  # routing untouched
+    assert "-p" not in argv
     assert "loop/briefs/ML/PROJECT-INSTRUCTIONS.md" in argv[-1]
     assert "loop/briefs/ML/ML-GATE-PATTERNS.md" in argv[-1]
     assert sys.executable in argv[-1]
     assert call["LOOP_STAGE"] == "harness" and Path(call["cwd"]) == project
-    assert (project / "BOOTSTRAP.md").is_file()
+    assert claude.load_loop_config(project)["roles"]["harness"]["model"] == "fable"  # routing untouched
 
 
-def test_new_model_and_effort_can_be_chosen(run, project):
-    record = run.tmp / "record.json"
-    out = run.ailoop("new", project, "--model", "fable", "--effort", "xhigh",
-                     LOOP_CLAUDE_CMD=run.fake_claude(), AILOOP_TEST_RECORD=record,
-                     AILOOP_TEST_WRITE_BOOTSTRAP=1)
-    assert out.returncode == 0, out.stdout
-    argv = json.loads(record.read_text(encoding="utf-8"))["argv"]
-    assert argv[argv.index("--model") + 1] == "fable"
-    assert argv[argv.index("--effort") + 1] == "xhigh"
-
-
-def test_the_interview_prompt_has_no_breaks_mid_sentence(project):
-    for line in cli.interview_prompt(project, "generic").splitlines():
+@pytest.mark.parametrize("terminal", [True, False])
+def test_the_opening_message_has_no_breaks_mid_sentence(project, terminal):
+    for line in interview.opening(project, "generic", sys.executable, terminal).splitlines():
         assert not line or line.startswith(("- ", "You ", "The ", "Where ", "Begin ")), line
 
 
 def test_new_reports_when_no_brief_was_written(run, project):
-    out = run.ailoop("new", project, LOOP_CLAUDE_CMD=run.fake_claude())
+    out = run.ailoop("new", project, "--chat", "--model", "opus", LOOP_CLAUDE_CMD=run.fake_claude())
     assert out.returncode == 1 and "No BOOTSTRAP.md" in out.stdout
     (project / "BOOTSTRAP.md").write_text("# old\n", encoding="utf-8")
-    again = run.ailoop("new", project, "--force", LOOP_CLAUDE_CMD=run.fake_claude())
+    again = run.ailoop("new", project, "--chat", "--model", "opus", "--force",
+                       LOOP_CLAUDE_CMD=run.fake_claude())
     assert again.returncode == 1, "an untouched old brief is not a new one"
+
+
+# --------------------------------------------- the interview, in this terminal --
+
+WRITER = [
+    {"result": "What do you want to build?"},
+    {"result": "1. Which file holds the deals?\n2. What total do you need?"},
+    {"result": "The brief commits to a totals report.\nBRIEF WRITTEN",
+     "write": {"BOOTSTRAP.md": "# Brief\n"}},
+]
+
+
+def test_the_interview_happens_here_and_claude_code_writes_the_brief(run, project):
+    env = run.scripted({"harness:*:*": WRITER})
+    answers = "\n" "A deal totals report\n\n" "1. data/deals.csv\n2. the sum\n\n" "\n"
+    out = run.ailoop("new", project, stdin=answers, **env)
+    assert out.returncode == 0, out.stdout
+    assert "What do you want to build?" in out.stdout and "Which file holds" in out.stdout
+    assert "BRIEF WRITTEN" not in out.stdout                       # the marker is not shown
+    assert (project / "BOOTSTRAP.md").read_text(encoding="utf-8") == "# Brief\n"
+    calls = run.calls()
+    assert [c["stage"] for c in calls] == ["harness"] * 3
+    assert {(c["model"], c["effort"], c["permission_mode"]) for c in calls} == {("fable", "xhigh", "auto")}
+    assert "-p" in calls[0]["argv"] and "Bootstrap Writer" in calls[0]["prompt"]
+    assert "BRIEF WRITTEN" in calls[0]["prompt"]
+    assert calls[1]["prompt"] == "A deal totals report"
+    assert calls[2]["prompt"] == "1. data/deals.csv\n2. the sum"
+    assert [c["resume"] for c in calls] == [None, "sess-1", "sess-2"]   # one session throughout
+
+
+def test_changes_can_be_asked_for_after_the_brief_is_written(run, project):
+    env = run.scripted({"harness:*:*": WRITER[:1] + WRITER[2:] + [
+        {"result": "Done: weekly now.\nBRIEF WRITTEN", "write": {"BOOTSTRAP.md": "# Weekly\n"}}]})
+    answers = "A report\n\n" "Make it weekly\n\n" "\n"
+    out = run.ailoop("new", project, "--model", "opus", stdin=answers, **env)
+    assert out.returncode == 0, out.stdout
+    assert (project / "BOOTSTRAP.md").read_text(encoding="utf-8") == "# Weekly\n"
+    assert run.calls()[-1]["prompt"] == "Make it weekly"
+
+
+def test_quitting_before_the_brief_is_written(run, project):
+    env = run.scripted({"harness:*:*": WRITER})
+    out = run.ailoop("new", project, "--model", "opus", stdin="/quit\n", **env)
+    assert out.returncode == 1 and "No BOOTSTRAP.md" in out.stdout
+    assert len(run.calls()) == 1
+
+
+def test_not_signed_in_says_how_to_sign_in(run, project):
+    env = run.scripted({"harness:*:*": [
+        {"is_error": True, "result": "Not logged in · Please run /login", "turns": 0, "cost": 0}]})
+    out = run.ailoop("new", project, "--model", "opus", **env)
+    assert out.returncode == 1
+    assert "not signed in" in out.stdout and "/login" in out.stdout and "ailoop key set" in out.stdout
+
+
+def test_an_error_from_claude_code_is_shown(run, project):
+    env = run.scripted({"harness:*:*": [
+        {"is_error": True, "result": "Overloaded, try later", "turns": 0, "cost": 0}]})
+    out = run.ailoop("new", project, "--model", "opus", stdin="n\n", **env)
+    assert out.returncode == 1 and "could not reply: Overloaded" in out.stdout
 
 
 # ---------------------------------------------------------------------- key --

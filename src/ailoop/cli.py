@@ -1,23 +1,24 @@
-"""The ailoop command line: init, new, key, doctor.
+"""The ailoop command line: start, init, new, key, doctor.
 
-Every stage of the loop itself still runs through the kit's own driver,
+`ailoop start` takes a project through the whole loop, one checkpoint at a
+time. Every stage of the loop itself still runs through the kit's own driver,
 `python loop/run_loop.py ...`, exactly as ailoop-engineering's SETUP-GUIDE.md
-describes. ailoop only installs, briefs, signs in and checks.
+describes. The other commands are the individual steps.
 
-Exit codes follow the kit: 0 done, 1 failed, 3 a problem with the environment.
+Exit codes follow the kit: 0 done, 1 failed, 2 stopped and needs you,
+3 a problem with the environment.
 """
 from __future__ import annotations
 
 import argparse
 import getpass
-import os
-import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from . import __version__, auth, claude, kit
+from . import __version__, auth, claude, interview, kit, start
+from .kit import in_venv, interpreter_problem
 
 EXIT_OK, EXIT_FAILED, EXIT_PROBLEM = 0, 1, 3
 
@@ -27,21 +28,6 @@ class Problem(Exception):
 
 
 # ------------------------------------------------------------------ helpers --
-
-def interpreter_problem(python: str, prefix: str) -> str | None:
-    """Why ``python`` must not be pinned into a project's hooks, or None."""
-    if "windowsapps" in python.lower():
-        return (f"{python} is the Microsoft Store stub, not a real interpreter. Install "
-                "ailoop into the project's own virtual environment and run it from there.")
-    if "pipx" in (part.lower() for part in re.split(r"[\\/]", prefix)):
-        return ("ailoop is running from a pipx environment. `ailoop init` pins the interpreter "
-                "that runs it into the project's hooks, so install ailoop into the project's "
-                "own virtual environment instead:\n    <venv python> -m pip install ailoop")
-    return None
-
-
-def in_venv() -> bool:
-    return sys.prefix != getattr(sys, "base_prefix", sys.prefix)
 
 
 def require_kit(project: Path) -> None:
@@ -100,47 +86,11 @@ def cmd_init(args) -> int:
     print("\nNext:")
     print("  1. Sign in, once per machine: run `claude`, type /login, then /exit")
     print("     (your Claude plan), or store an API key: ailoop key set")
-    print("  2. ailoop new                (the interview that writes BOOTSTRAP.md)")
-    print("  3. commit                    (the kit and the brief are your baseline)")
-    print("  4. ailoop doctor --live      (once per machine: one tiny real call)")
-    print(f"  5. {sys.executable} loop/run_loop.py harness")
+    print("  2. ailoop start              (takes you through the rest, one checkpoint at a time)")
     return EXIT_OK
 
 
 # ---------------------------------------------------------------------- new --
-
-# One paragraph per line: the terminal wraps them, so no hard breaks mid-sentence.
-INTERVIEW = (
-    "You are the Bootstrap Writer for this project. Your instructions are in "
-    "loop/briefs/{kind}/PROJECT-INSTRUCTIONS.md: read that file now and follow everything "
-    "below its first '---' line.\n"
-    "\n"
-    "The project knowledge those instructions refer to is in this folder:\n"
-    "{files}\n"
-    "\n"
-    "Where the instructions assume claude.ai, do this instead:\n"
-    "- Write the finished brief to BOOTSTRAP.md in the project root, not as an artifact. "
-    "Write no other file.\n"
-    "- The loop kit is already installed in this project. The project interpreter, already "
-    "pinned into the hooks, is: {python}\n"
-    "- In your close-out, the user runs `ailoop doctor` (and `ailoop doctor --live` the "
-    "first time on a machine) in place of `run_loop.py doctor`. Every other command is as "
-    "the setup guide gives it.\n"
-    "\n"
-    "Begin by asking me what I want to build."
-)
-INTERVIEW_MODEL, INTERVIEW_EFFORT = "opus", "high"
-
-
-def interview_prompt(project: Path, kind: str) -> str:
-    folder = kit.KINDS[kind]
-    files = sorted(p.relative_to(project).as_posix()
-                   for p in (project / "loop" / "briefs" / folder).glob("*.md")
-                   if p.name != "PROJECT-INSTRUCTIONS.md")
-    files += [f"loop/briefs/{name}" for name in kit.SHARED_DOCS]
-    return INTERVIEW.format(kind=folder, files="\n".join(f"- {f}" for f in files),
-                            python=sys.executable)
-
 
 def cmd_new(args) -> int:
     project = project_path(args.project)
@@ -163,21 +113,31 @@ def cmd_new(args) -> int:
     if not cmd:
         raise Problem("Claude Code was not found. Run `ailoop init --claude bundled`, or "
                       "install Claude Code and put `claude` on PATH.")
-    argv = cmd + ["--model", args.model, "--effort", args.effort,
-                  interview_prompt(project, args.kind)]
-    env = dict(os.environ, LOOP_STAGE="harness", LOOP_DRIVER="1")
+    model, effort = interview.choose_model(args.model, args.effort)
     before = target.stat().st_mtime_ns if target.exists() else None
-    print(f"Starting the interview on {args.model} ({args.effort} effort). "
-          "It ends by writing BOOTSTRAP.md; exit the session when it has.")
-    try:
-        subprocess.call(argv, cwd=str(project), env=env)
-    except OSError as exc:
-        raise Problem(f"could not start Claude Code ({cmd[0]}): {exc}")
+    if args.chat:
+        print(f"Starting the interview in Claude Code on {model} ({effort} effort). It ends by "
+              "writing BOOTSTRAP.md; exit the session when it has.")
+        try:
+            interview.run_in_chat(project, cmd, model, effort, args.kind, sys.executable)
+        except OSError as exc:
+            raise Problem(f"could not start Claude Code ({cmd[0]}): {exc}")
+    else:
+        mode = claude.load_loop_config(project).get("permission_mode", "auto")
+        interview.run(project, cmd, model, effort, args.kind, sys.executable, mode)
     if not target.is_file() or target.stat().st_mtime_ns == before:
         print("No BOOTSTRAP.md was written. Run `ailoop new` again, or `ailoop new --template`.")
         return EXIT_FAILED
-    print(f"\nBOOTSTRAP.md is written. Read it, then commit, then: ailoop doctor")
+    print("\nBOOTSTRAP.md is written. Next: commit it, then run the harness stage; "
+          "or run `ailoop start` to be taken through the rest.")
     return EXIT_OK
+
+
+# -------------------------------------------------------------------- start --
+
+def cmd_start(args) -> int:
+    project = project_path(args.project)
+    return start.Flow(project, args.model, args.effort).run()
 
 
 # ---------------------------------------------------------------------- key --
@@ -277,6 +237,12 @@ def build_parser() -> argparse.ArgumentParser:
                         version=f"ailoop {__version__} ({kit.kit_label()})")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p = sub.add_parser("start", help="take a project through the whole loop, stopping for you "
+                                     "at each checkpoint (run it again to carry on)")
+    p.add_argument("project", nargs="?", default=".")
+    p.add_argument("--model", help="model for the brief interview (default: ask, recommending fable)")
+    p.add_argument("--effort", help="effort for the brief interview (default: per model)")
+
     p = sub.add_parser("init", help="install or upgrade the loop kit in a project")
     p.add_argument("project", nargs="?", default=".")
     p.add_argument("--claude", choices=["bundled", "system"],
@@ -289,11 +255,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kind", choices=sorted(kit.KINDS), default="generic",
                    help="generic: applications; ml: modelling tools")
     p.add_argument("--template", action="store_true", help="copy the template instead of interviewing")
-    p.add_argument("--model", default=INTERVIEW_MODEL,
-                   help=f"model for the interview (default {INTERVIEW_MODEL}). The loop's "
-                        "own stages keep their routing in loop/loop.json")
-    p.add_argument("--effort", default=INTERVIEW_EFFORT,
-                   help=f"effort for the interview (default {INTERVIEW_EFFORT})")
+    p.add_argument("--model", help="model for the interview (default: ask, recommending fable). "
+                                   "The loop's own stages keep their routing in loop/loop.json")
+    p.add_argument("--effort", help="effort for the interview (default: per model)")
+    p.add_argument("--chat", action="store_true",
+                   help="hold the interview inside a Claude Code session instead of here")
     p.add_argument("--force", action="store_true", help="replace an existing BOOTSTRAP.md")
 
     p = sub.add_parser("key", help="the Anthropic API key the loop uses")
@@ -320,7 +286,8 @@ def main(argv=None) -> int:
         except (AttributeError, ValueError):
             pass
     args = build_parser().parse_args(argv)
-    handler = {"init": cmd_init, "new": cmd_new, "key": cmd_key, "doctor": cmd_doctor}[args.command]
+    handler = {"start": cmd_start, "init": cmd_init, "new": cmd_new, "key": cmd_key,
+               "doctor": cmd_doctor}[args.command]
     try:
         return handler(args)
     except (Problem, kit.KitMissing) as exc:

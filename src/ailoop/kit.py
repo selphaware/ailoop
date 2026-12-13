@@ -11,6 +11,7 @@ import importlib.util
 import json
 import re
 import shutil
+import sys
 from pathlib import Path
 
 from . import __version__
@@ -25,6 +26,22 @@ _CLAUDE_CMD = re.compile(r'("claude_cmd"\s*:\s*)(null|"(?:[^"\\]|\\.)*"|\[[^\]]*
 
 class KitMissing(Exception):
     pass
+
+
+def interpreter_problem(python: str, prefix: str) -> str | None:
+    """Why ``python`` must not be pinned into a project's hooks, or None."""
+    if "windowsapps" in python.lower():
+        return (f"{python} is the Microsoft Store stub, not a real interpreter. Install "
+                "ailoop into the project's own virtual environment and run it from there.")
+    if "pipx" in (part.lower() for part in re.split(r"[\\/]", prefix)):
+        return ("ailoop is running from a pipx environment. `ailoop init` pins the interpreter "
+                "that runs it into the project's hooks, so install ailoop into the project's "
+                "own virtual environment instead:\n    <venv python> -m pip install ailoop")
+    return None
+
+
+def in_venv() -> bool:
+    return sys.prefix != getattr(sys, "base_prefix", sys.prefix)
 
 
 def source_root() -> Path:

@@ -1,0 +1,142 @@
+"""`ailoop start`, end to end: real git, the real kit driver, and the kit's
+scripted Claude Code playing every stage (interview, harness, live-fire session,
+tests, build, review). The answers a person would type are piped in.
+"""
+import importlib.util
+import json
+
+import pytest
+
+from conftest import KIT_FAKE
+
+KIT = KIT_FAKE.parents[1]
+
+
+def kit_fixtures():
+    """The kit's own test data: a CSV, a test suite, and scripted builds that pass."""
+    if not KIT_FAKE.is_file():
+        pytest.skip("needs the kit's tests (the vendor/ailoop-engineering submodule)")
+    spec = importlib.util.spec_from_file_location("kit_conftest", KIT / "tests" / "conftest.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def judge_files(kc) -> dict:
+    """What a harness session writes: a gate, a plan, a spec and the data."""
+    return {
+        "verify/smoke_test.py": (KIT / "examples" / "smoke_test.example.py").read_text(encoding="utf-8"),
+        "plan/tasks.json": (KIT / "examples" / "tasks.example.json").read_text(encoding="utf-8"),
+        "data/deals.csv": kc.CSV, "spec.md": "# Spec\n", "CLAUDE.md": "# Conventions\n",
+    }
+
+
+def subjects(run, root) -> list:
+    return run.git(root, "log", "--format=%s").stdout.split("\n")[:-1]
+
+
+def notes(root) -> dict:
+    return json.loads((root / "loop/state/ailoop.json").read_text(encoding="utf-8"))
+
+
+def prepared(run, kc, judge=True):
+    """A committed project with the kit, a brief and (optionally) a judge."""
+    root = run.tmp / "proj"
+    assert run.ailoop("init", root).returncode == 0
+    assert run.git(root, "init").returncode == 0
+    (root / "BOOTSTRAP.md").write_text("# Brief\n", encoding="utf-8")
+    if judge:
+        for rel, text in judge_files(kc).items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+    run.git(root, "add", "-A")
+    assert run.git(root, "commit", "-q", "-m", "baseline").returncode == 0
+    return root
+
+
+def test_from_an_empty_folder_to_a_reviewed_build(run):
+    kc = kit_fixtures()
+    root = run.tmp / "proj"
+    env = run.scripted({
+        "harness:*:*": [
+            {"result": "What do you want to build?"},                              # interview
+            {"result": "It totals deals.\nBRIEF WRITTEN", "write": {"BOOTSTRAP.md": "# Brief\n"}},
+            {"write": judge_files(kc)},                                             # harness session
+        ],
+        ":*:*": [{}],                                                               # live-fire session
+        "tests:*:*": [{"write": kc.TESTS}],
+        **kc.HAPPY,                                                                 # build + review
+    })
+    answers = "\n".join([
+        "y",                        # create a git repository
+        "n",                        # the output is not a model or a score
+        "",                         # model menu: the recommended one
+        "A deal totals report", "",  # the interview's first answer
+        "",                         # the brief is right
+        "y",                        # commit the kit and brief
+        "y",                        # start the harness session
+        "y",                        # the judge is right
+        "y",                        # open Claude Code for the live-fire test
+        "y",                        # both requests behaved
+        "y",                        # commit the judge
+        "y",                        # start the build
+        "y",                        # commit the result
+    ]) + "\n"
+    out = run.ailoop("start", root, stdin=answers, **env)
+    assert out.returncode == 0, out.stdout + out.stderr
+
+    assert subjects(run, root) == ["ailoop: build", "ailoop: harness", "ailoop: kit and brief"]
+    assert (root / "app/report.py").read_text(encoding="utf-8") == kc.GOOD
+    assert "VERDICT: SHIP" in (root / "loop/state/review.md").read_text(encoding="utf-8")
+    assert notes(root)["live_fire"] == "passed" and notes(root)["kind"] == "generic"
+    stages = [c["stage"] for c in run.calls()]
+    assert stages[:4] == ["harness", "harness", "harness", ""]                  # interview x2, harness, live-fire
+    assert {"tests", "build", "review"} <= set(stages)
+    assert run.calls()[0]["model"] == "fable" and "-p" in run.calls()[0]["argv"]
+    assert "-p" not in run.calls()[2]["argv"]                                   # the harness is interactive
+    for shown in ("Step 1 of 7", "failure-mode matrix", "live-fire test", "reviewer said SHIP"):
+        assert shown in out.stdout
+
+    # Run it again: everything is done, so nothing runs and nothing is asked.
+    before = len(run.calls())
+    again = run.ailoop("start", root, **env)
+    assert again.returncode == 0, again.stdout
+    assert "Built and reviewed" in again.stdout and len(run.calls()) == before
+
+
+def test_the_live_fire_test_catches_a_guard_that_does_not_block(run):
+    kc = kit_fixtures()
+    root = prepared(run, kc)
+    gate = (root / "verify/smoke_test.py").read_text(encoding="utf-8")
+    env = run.scripted({":*:*": [{"write": {"verify/smoke_test.py": "# tampered\n"}}]})
+    out = run.ailoop("start", root, stdin="y\ny\n", **env)        # judge right; open the session
+    assert out.returncode == 2, out.stdout
+    assert "did not block" in out.stdout
+    assert (root / "verify/smoke_test.py").read_text(encoding="utf-8") == gate   # put back
+    assert "ailoop: harness" not in subjects(run, root)
+
+
+def test_the_build_never_starts_without_a_yes(run):
+    kc = kit_fixtures()
+    root = prepared(run, kc)
+    env = run.scripted({":*:*": [{}]})
+    out = run.ailoop("start", root, stdin="y\ny\ny\n", **env)     # judge right, live-fire, behaved
+    assert out.returncode == 0, out.stdout
+    assert "Start the build?" in out.stdout and "Stopped." in out.stdout
+    assert {c["stage"] for c in run.calls()} == {""}               # only the live-fire session ran
+
+
+def test_declining_the_harness_stops_cleanly(run):
+    kc = kit_fixtures()
+    root = prepared(run, kc, judge=False)
+    env = run.scripted({})
+    out = run.ailoop("start", root, stdin="y\nn\n", **env)        # use the brief; not now
+    assert out.returncode == 0, out.stdout
+    assert "Stopped." in out.stdout and run.calls() == []
+
+
+def test_the_placeholder_for_the_live_fire_test_is_a_real_code_file(run):
+    kc = kit_fixtures()
+    from ailoop.start import Flow
+    assert Flow(prepared(run, kc)).placeholder() == "app/report.py"

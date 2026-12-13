@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
+KIT_FAKE = HERE.parent / "vendor" / "ailoop-engineering" / "kit" / "tests" / "fake_claude.py"
 CREDENTIAL_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
                    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
                    "LOOP_CLAUDE_CMD", "LOOP_STAGE", "LOOP_DRIVER", "CLAUDE_PROJECT_DIR")
@@ -24,6 +25,10 @@ class Runner:
         self.keyring_file = tmp_path / "keyring.json"
         self.config_dir = tmp_path / "claude-config"
         self.config_dir.mkdir()
+        self.gitconfig = tmp_path / "gitconfig"
+        self.gitconfig.write_text("[init]\n\tdefaultBranch = main\n", encoding="utf-8")
+        self.scenario = tmp_path / "scenario.json"
+        self.fake_log = tmp_path / "fake.log"
 
     def env(self, **extra) -> dict:
         env = {k: v for k, v in os.environ.items() if k not in CREDENTIAL_VARS}
@@ -33,12 +38,34 @@ class Runner:
             "PYTHONPATH": os.pathsep.join([str(HERE), env.get("PYTHONPATH", "")]).rstrip(os.pathsep),
             "CLAUDE_CONFIG_DIR": str(self.config_dir),
             "PYTHONIOENCODING": "utf-8",
+            # git: a fixed identity, and none of the person's own configuration
+            "GIT_CONFIG_GLOBAL": str(self.gitconfig), "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "ailoop tests", "GIT_AUTHOR_EMAIL": "tests@example.com",
+            "GIT_COMMITTER_NAME": "ailoop tests", "GIT_COMMITTER_EMAIL": "tests@example.com",
         })
         env.update({k: str(v) for k, v in extra.items()})
         return env
 
     def fake_claude(self) -> str:
         return json.dumps([sys.executable, str(HERE / "fake_claude.py")])
+
+    def scripted(self, scenario: dict) -> dict:
+        """Environment for the kit's scripted Claude Code, which plays every stage."""
+        if not KIT_FAKE.is_file():
+            pytest.skip("needs the kit's tests (the vendor/ailoop-engineering submodule)")
+        self.scenario.write_text(json.dumps(scenario), encoding="utf-8")
+        self.scenario.with_suffix(".count").unlink(missing_ok=True)
+        return {"LOOP_CLAUDE_CMD": json.dumps([sys.executable, str(KIT_FAKE)]),
+                "FAKE_SCENARIO": str(self.scenario), "FAKE_LOG": str(self.fake_log)}
+
+    def calls(self) -> list:
+        if not self.fake_log.exists():
+            return []
+        return [json.loads(line) for line in self.fake_log.read_text(encoding="utf-8").splitlines()]
+
+    def git(self, root: Path, *args) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=root, env=self.env(), capture_output=True,
+                              text=True, encoding="utf-8")
 
     def ailoop(self, *args, cwd=None, stdin="", **env):
         return subprocess.run([sys.executable, "-m", "ailoop", *map(str, args)],

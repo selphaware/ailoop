@@ -1,0 +1,274 @@
+"""The interview that writes BOOTSTRAP.md.
+
+By default it is held in ailoop's own terminal prompts: each answer goes to
+Claude Code in the background (`claude -p`, resuming one session), which
+follows the kit's Bootstrap Writer instructions and finally writes BOOTSTRAP.md
+itself. It runs in the harness stage, so the kit's guard lets it write the
+brief and never the kit. With --chat the same interview runs inside an
+interactive Claude Code session instead.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import kit, ui
+
+# (model, effort, description). The first is the recommendation.
+MODELS = [
+    ("fable", "xhigh", "Fable, xhigh effort: the strongest. Recommended, because every later "
+                       "stage builds on the brief. On a Claude plan it uses your allowance fastest."),
+    ("opus", "high", "Opus, high effort: strong and quicker; uses less of your allowance."),
+    ("sonnet", "medium", "Sonnet, medium effort: fastest and cheapest; fine for a small, "
+                         "well-understood project."),
+]
+DEFAULT_EFFORT = {model: effort for model, effort, _ in MODELS}
+DONE_MARK = "BRIEF WRITTEN"
+CALL_TIMEOUT_MIN = 30
+
+
+def choose_model(model: str | None = None, effort: str | None = None) -> tuple[str, str]:
+    """The model and effort for the interview: as given, or from a menu."""
+    if model:
+        return model, effort or DEFAULT_EFFORT.get(model, "high")
+    index = ui.choose("Which model should write your brief?", [text for *_, text in MODELS])
+    chosen, default_effort, _ = MODELS[index]
+    return chosen, effort or default_effort
+
+
+# ------------------------------------------------------------------ prompts --
+
+def knowledge_files(project: Path, kind: str) -> list[str]:
+    folder = kit.KINDS[kind]
+    files = sorted(p.relative_to(project).as_posix()
+                   for p in (project / "loop" / "briefs" / folder).glob("*.md")
+                   if p.name != "PROJECT-INSTRUCTIONS.md")
+    return files + [f"loop/briefs/{name}" for name in kit.SHARED_DOCS]
+
+
+def _head(project: Path, kind: str) -> str:
+    folder = kit.KINDS[kind]
+    files = "\n".join(f"- {f}" for f in knowledge_files(project, kind))
+    return (
+        "You are the Bootstrap Writer for this project. Your instructions are in "
+        f"loop/briefs/{folder}/PROJECT-INSTRUCTIONS.md: read that file now and follow everything "
+        "below its first '---' line.\n"
+        "\n"
+        "The project knowledge those instructions refer to is in this folder:\n"
+        f"{files}\n"
+    )
+
+
+def opening(project: Path, kind: str, python: str, terminal: bool = True) -> str:
+    """The first message to the writer. One paragraph per line: terminals wrap them."""
+    if not terminal:
+        return _head(project, kind) + (
+            "\n"
+            "Where the instructions assume claude.ai, do this instead:\n"
+            "- Write the finished brief to BOOTSTRAP.md in the project root, not as an artifact. "
+            "Write no other file.\n"
+            "- The loop kit is already installed in this project. The project interpreter, already "
+            f"pinned into the hooks, is: {python}\n"
+            "- In your close-out, the user runs `ailoop doctor` (and `ailoop doctor --live` the "
+            "first time on a machine) in place of `run_loop.py doctor`. Every other command is as "
+            "the setup guide gives it.\n"
+            "\n"
+            "Begin by asking me what I want to build."
+        )
+    return _head(project, kind) + (
+        "\n"
+        "You are talking to the user through ailoop, a plain terminal program, not a chat app. "
+        "Each reply of yours is printed as plain text, and the user's typed answer comes back "
+        "as your next message. So:\n"
+        "- Keep replies easy to read in a terminal: short paragraphs and lists, no tables.\n"
+        "- Number your questions, so the user can answer by number.\n"
+        "- The user may name a file in this folder, such as a data sample or notes. Read it.\n"
+        "- Write the finished brief to BOOTSTRAP.md in the project root, not as an artifact. "
+        "Write no other file. Then reply with a short summary of what the brief commits to "
+        "(the deliverable, how the gate judges it, the silent failures it guards against) "
+        f"and end your reply with a line that says exactly: {DONE_MARK}\n"
+        "- If the user then asks for changes, update BOOTSTRAP.md and end your reply with "
+        f"{DONE_MARK} again.\n"
+        "- The loop kit is already installed in this project. The project interpreter, already "
+        f"pinned into the hooks, is: {python}\n"
+        "- Leave the list of next commands out of your close-out: ailoop takes the user "
+        "through the next steps.\n"
+        "\n"
+        "Begin by asking me what I want to build."
+    )
+
+
+# ------------------------------------------------------------- the writer --
+
+@dataclass
+class Reply:
+    text: str = ""
+    cost: float = 0.0
+    error: str = ""
+    needs_login: bool = False
+
+
+def _parse(raw: str) -> dict | None:
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        pass
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                data = json.loads(line)
+                return data if isinstance(data, dict) else None
+            except ValueError:
+                continue
+    return None
+
+
+def _needs_login(text: str) -> bool:
+    low = text.lower()
+    return "not logged in" in low or "/login" in low or "please log in" in low
+
+
+class Writer:
+    """One Claude Code session, driven a message at a time with `claude -p`."""
+
+    def __init__(self, project: Path, cmd: list[str], model: str, effort: str,
+                 permission_mode: str = "auto"):
+        self.project, self.cmd = project, cmd
+        self.model, self.effort, self.permission_mode = model, effort, permission_mode
+        self.session: str | None = None
+        self.calls = 0
+        self.spent = 0.0
+
+    def send(self, message: str) -> Reply:
+        argv = self.cmd + [
+            "-p", "--output-format", "json",
+            "--model", self.model, "--effort", self.effort,
+            "--permission-mode", self.permission_mode, "--permission-prompts", "none",
+        ]
+        if self.session:
+            argv += ["--resume", self.session]
+        env = dict(os.environ, LOOP_STAGE="harness", LOOP_DRIVER="1", PYTHONIOENCODING="utf-8")
+        for name in ("LOOP_ACCEPT", "LOOP_TASK"):
+            env.pop(name, None)
+        try:
+            proc = subprocess.run(argv, cwd=str(self.project), env=env, input=message, text=True,
+                                  encoding="utf-8", errors="replace", capture_output=True,
+                                  timeout=CALL_TIMEOUT_MIN * 60)
+        except subprocess.TimeoutExpired:
+            return Reply(error=f"no reply within {CALL_TIMEOUT_MIN} minutes")
+        except OSError as exc:
+            return Reply(error=f"could not start Claude Code ({argv[0]}): {exc}")
+        self.calls += 1
+        raw, err = proc.stdout or "", proc.stderr or ""
+        logs = self.project / "loop" / "state" / "logs"
+        try:
+            logs.mkdir(parents=True, exist_ok=True)
+            (logs / f"interview-{self.calls}.json").write_text(raw, encoding="utf-8")
+            if err.strip():
+                (logs / f"interview-{self.calls}.stderr.txt").write_text(err, encoding="utf-8")
+        except OSError:
+            pass
+
+        data = _parse(raw)
+        if data is None:
+            detail = (err or raw).strip()[-1500:] or f"Claude Code exited with code {proc.returncode}"
+            return Reply(error=detail, needs_login=_needs_login(detail))
+        cost = float(data.get("total_cost_usd") or 0.0)
+        self.spent += cost
+        if data.get("session_id"):
+            self.session = data["session_id"]
+        text = str(data.get("result") or "")
+        if data.get("is_error") or (proc.returncode != 0 and not text):
+            detail = text or err.strip()[-1500:] or "Claude Code reported an error"
+            return Reply(cost=cost, error=detail, needs_login=_needs_login(detail))
+        if not text and "max_turns" in str(data.get("subtype", "")):
+            return Reply(cost=cost, error="the writer ran out of turns before replying")
+        return Reply(text=text, cost=cost)
+
+
+# ------------------------------------------------------------ the interview --
+
+def offer_sign_in(cmd: list[str], project: Path) -> bool:
+    """Claude Code is not signed in: open it so the person can /login. True to retry."""
+    ui.say("\nClaude Code is not signed in on this machine.")
+    if not ui.interactive():
+        ui.say("Sign in once: run `claude`, type /login and follow the steps, then /exit. "
+               "Or store an API key: ailoop key set. Then run this again.")
+        return False
+    if ui.ask("Open Claude Code now to sign in? (type /login, follow the steps, then /exit)",
+              "Yn") != "y":
+        return False
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LOOP_")}
+    subprocess.call(cmd, cwd=str(project), env=env)
+    return True
+
+
+def _signature(path: Path):
+    try:
+        return path.stat().st_mtime_ns, path.stat().st_size
+    except OSError:
+        return None
+
+
+def _show(text: str) -> None:
+    lines = [line for line in text.strip().splitlines() if line.strip() != DONE_MARK]
+    ui.say()
+    ui.say("\n".join(lines).rstrip())
+
+
+def run(project: Path, cmd: list[str], model: str, effort: str, kind: str, python: str,
+        permission_mode: str = "auto") -> bool:
+    """Hold the interview in the terminal. True once BOOTSTRAP.md is written and accepted."""
+    target = project / "BOOTSTRAP.md"
+    writer = Writer(project, cmd, model, effort, permission_mode)
+    ui.say(f"The brief is written by {model} ({effort} effort), through Claude Code.")
+    ui.say("Answer in your own words. To send, press Enter on an empty line. For a data "
+           "sample or notes, save them in this folder and give the file name. "
+           "Type /quit to stop.")
+    message = opening(project, kind, python, terminal=True)
+    start = _signature(target)
+    written = False
+    while True:
+        with ui.Waiting(f"{model} is working"):
+            reply = writer.send(message)
+        if reply.needs_login:
+            if offer_sign_in(cmd, project):
+                continue
+            return False
+        if reply.error:
+            ui.say(f"\nThe writer could not reply: {reply.error}")
+            if ui.ask("Try again?", "Yn") == "y":
+                continue
+            return False
+        _show(reply.text)
+        if writer.spent:
+            ui.say(f"   (est. ${writer.spent:.2f} so far)")
+        written = written or _signature(target) != start
+
+        if written:
+            ui.say("\nBOOTSTRAP.md is written: read it in the project folder. Press Enter on an "
+                   "empty line if it's right, or type what to change.")
+        while True:
+            answer = ui.read_answer()
+            if answer is None or answer.strip().lower() in ("/quit", "/exit", "/q"):
+                return written
+            if answer.strip():
+                break
+            if written:
+                return True
+            ui.say("(Type your answer first, then an empty line to send it. /quit to stop.)")
+        message = answer
+
+
+def run_in_chat(project: Path, cmd: list[str], model: str, effort: str, kind: str,
+                python: str) -> int:
+    """The same interview inside an interactive Claude Code session."""
+    argv = cmd + ["--model", model, "--effort", effort,
+                  opening(project, kind, python, terminal=False)]
+    env = dict(os.environ, LOOP_STAGE="harness", LOOP_DRIVER="1")
+    return subprocess.call(argv, cwd=str(project), env=env)
