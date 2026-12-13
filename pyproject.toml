@@ -1,0 +1,73 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ailoop"
+dynamic = ["version"]
+description = "Autonomous, model-routed build loops for Claude Code, with a judge the agents cannot edit."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "selphaware" }]
+requires-python = ">=3.10"
+dependencies = [
+    # Ships Claude Code itself (claude_agent_sdk/_bundled). 0.2.193 bundles 2.1.346;
+    # the kit needs 2.1.302 or later. The upper bound guards the bundled path.
+    "claude-agent-sdk>=0.2.193,<0.3",
+    "keyring>=25",
+    "pytest>=8",          # the kit's driver and gate need it in the project interpreter
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.40"]
+
+[project.scripts]
+ailoop = "ailoop.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/selphaware/ailoop"
+Method = "https://github.com/selphaware/ailoop-engineering"
+
+[tool.hatch.version]
+path = "src/ailoop/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ailoop"]
+
+# The kit, from the pinned submodule, into ailoop/_kit with the repo's own layout.
+[tool.hatch.build.targets.wheel.force-include]
+"vendor/ailoop-engineering/kit/install_kit.py" = "ailoop/_kit/kit/install_kit.py"
+"vendor/ailoop-engineering/kit/template" = "ailoop/_kit/kit/template"
+"vendor/ailoop-engineering/kit/examples" = "ailoop/_kit/kit/examples"
+"vendor/ailoop-engineering/generic" = "ailoop/_kit/generic"
+"vendor/ailoop-engineering/ML" = "ailoop/_kit/ML"
+"vendor/ailoop-engineering/SETUP-GUIDE.md" = "ailoop/_kit/SETUP-GUIDE.md"
+"vendor/ailoop-engineering/MODEL-ROUTING.md" = "ailoop/_kit/MODEL-ROUTING.md"
+"vendor/ailoop-engineering/LICENSE" = "ailoop/_kit/LICENSE"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src",
+    "tests",
+    "vendor/ailoop-engineering",
+    "README.md",
+    "RELEASING.md",
+    "LICENSE",
+    "pyproject.toml",
+]
+exclude = ["vendor/ailoop-engineering/.git", "**/__pycache__"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

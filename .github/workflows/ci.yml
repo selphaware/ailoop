@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        python: ["3.10", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Build the sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Install the wheel, as a user would
+        shell: bash
+        run: python -m pip install dist/*.whl
+
+      - name: ailoop tests (against the installed wheel)
+        run: python -m pytest tests -q
+
+      - name: The kit's own tests (the shipped commit)
+        run: python -m pytest vendor/ailoop-engineering/kit/tests -q

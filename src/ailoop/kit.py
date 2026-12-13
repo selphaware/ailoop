@@ -1,0 +1,126 @@
+"""The shipped ailoop-engineering files, and installing them into a project.
+
+The kit itself is installed by ailoop-engineering's own installer
+(kit/install_kit.py), unchanged. This module adds three things around it:
+reference copies of the briefs and guides under loop/briefs/, the Claude Code
+command in loop/loop.json, and loop/KIT_VERSION.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import shutil
+from pathlib import Path
+
+from . import __version__
+from ._kitref import KIT_REF, KIT_REPO, KIT_TAG
+
+PKG = Path(__file__).resolve().parent
+KINDS = {"generic": "generic", "ml": "ML"}
+SHARED_DOCS = ("SETUP-GUIDE.md", "MODEL-ROUTING.md")
+VERSION_FILE = "loop/KIT_VERSION"
+_CLAUDE_CMD = re.compile(r'("claude_cmd"\s*:\s*)(null|"(?:[^"\\]|\\.)*"|\[[^\]]*\])')
+
+
+class KitMissing(Exception):
+    pass
+
+
+def source_root() -> Path:
+    """Root of the shipped ailoop-engineering files.
+
+    In an installed wheel: ailoop/_kit. In a source checkout: the submodule.
+    """
+    for root in (PKG / "_kit", PKG.parents[1] / "vendor" / "ailoop-engineering"):
+        if (root / "kit" / "install_kit.py").is_file():
+            return root
+    raise KitMissing("the ailoop-engineering kit files are missing from this installation "
+                     "(in a source checkout, run: git submodule update --init)")
+
+
+def kit_label() -> str:
+    return f"ailoop {__version__}, ailoop-engineering {KIT_TAG or KIT_REF[:12]}"
+
+
+def version_text() -> str:
+    ref = f"{KIT_TAG} ({KIT_REF})" if KIT_TAG else KIT_REF
+    return f"ailoop {__version__}\nailoop-engineering {ref}\n{KIT_REPO}\n"
+
+
+def installed_version(project: Path) -> str | None:
+    try:
+        return (project / VERSION_FILE).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _installer():
+    path = source_root() / "kit" / "install_kit.py"
+    spec = importlib.util.spec_from_file_location("ailoop_install_kit", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _copy(src: Path, project: Path, rel: str) -> list[str]:
+    dest = project / rel
+    if dest.exists() and dest.read_bytes() == src.read_bytes():
+        return []
+    verb = "updated  " if dest.exists() else "installed"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dest)
+    return [f"{verb} {rel}"]
+
+
+def copy_briefs(project: Path) -> list[str]:
+    """Reference copies of the briefs and guides, for `ailoop new` and the agents."""
+    root, actions = source_root(), []
+    for folder in KINDS.values():
+        for src in sorted((root / folder).glob("*.md")):
+            actions += _copy(src, project, f"loop/briefs/{folder}/{src.name}")
+    for name in SHARED_DOCS:
+        actions += _copy(root / name, project, f"loop/briefs/{name}")
+    return actions
+
+
+def set_claude_cmd(project: Path, value) -> bool:
+    """Set claude_cmd in loop/loop.json, keeping the rest of the file as written."""
+    path = project / "loop" / "loop.json"
+    text = path.read_text(encoding="utf-8")
+    cfg = json.loads(text)
+    if cfg.get("claude_cmd") == value:
+        return False
+    new, count = _CLAUDE_CMD.subn(lambda m: m.group(1) + json.dumps(value), text, count=1)
+    if count == 0:
+        cfg["claude_cmd"] = value
+        new = json.dumps(cfg, indent=2) + "\n"
+    if json.loads(new).get("claude_cmd") != value:
+        raise ValueError("could not set claude_cmd in loop/loop.json")
+    path.write_text(new, encoding="utf-8")
+    return True
+
+
+def install(project: Path, python: str, claude_choice: str | None,
+            bundled: Path | None) -> list[str]:
+    """Install or upgrade the kit in ``project``. Returns the actions taken.
+
+    claude_choice: None (pin the bundled Claude Code on a first install only),
+    "bundled" (pin it now) or "system" (use `claude` from PATH).
+    """
+    project.mkdir(parents=True, exist_ok=True)
+    actions = _installer().install(project, python, quiet=True)
+    actions += copy_briefs(project)
+
+    fresh = any(a.startswith("installed loop/loop.json") for a in actions)
+    if claude_choice == "system":
+        if set_claude_cmd(project, None):
+            actions.append("set       loop/loop.json claude_cmd -> `claude` on PATH")
+    elif bundled is not None and (claude_choice == "bundled" or fresh):
+        if set_claude_cmd(project, [str(bundled)]):
+            actions.append("set       loop/loop.json claude_cmd -> the bundled Claude Code")
+
+    if installed_version(project) != version_text():
+        (project / VERSION_FILE).write_text(version_text(), encoding="utf-8")
+        actions.append(f"wrote     {VERSION_FILE}")
+    return actions

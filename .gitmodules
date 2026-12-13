@@ -1,0 +1,3 @@
+[submodule "vendor/ailoop-engineering"]
+	path = vendor/ailoop-engineering
+	url = https://github.com/selphaware/ailoop-engineering
