@@ -241,3 +241,17 @@ def test_a_ready_browser_is_not_installed_twice(run, monkeypatch):
     flow.remember(browser="ready")
     flow.browser()
     assert calls == []
+
+
+def test_a_failed_commit_shows_gits_own_message(run):
+    kc = kit_fixtures()
+    root = prepared(run, kc, judge=False)
+    (root / "notes.txt").write_text("new\n", encoding="utf-8")
+    hook = root / ".git" / "hooks" / "pre-commit"            # git refuses every commit
+    hook.write_text("#!/bin/sh\necho 'pre-commit hook says no' >&2\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+    out = run.ailoop("start", root, stdin="y\ny\n", **run.scripted({}))   # use the brief; commit
+    assert out.returncode == 1
+    assert "Committing (git add, then git commit)..." in out.stdout
+    assert "pre-commit hook says no" in out.stderr                      # git's own words, live
+    assert "`git commit` failed" in out.stdout

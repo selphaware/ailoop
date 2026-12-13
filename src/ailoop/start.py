@@ -149,14 +149,16 @@ class Flow:
             raise Stop(EXIT_OK, "Stopped. Commit them yourself (git add -A, then git commit), "
                                 "then run `ailoop start` again.")
         existing = [p for p in paths if (self.project / p).exists()]
-        self.git("add", "-A", "--", *(existing or ["."]))
-        done = self.git("commit", "-q", "-m", message)
-        if done.returncode != 0:
-            raise Stop(EXIT_FAILED,
-                       "git could not commit:\n    " + (done.stderr or done.stdout).strip() +
-                       "\nIf git asks who you are, run git config --global user.name \"Your Name\" "
-                       "and git config --global user.email you@example.com, then run "
-                       "`ailoop start` again.")
+        # git runs in the person's terminal: its messages, and any question it asks
+        # (a signing key's passphrase, say), show as they happen.
+        ui.say("Committing (git add, then git commit)...")
+        steps = (["git", "add", "-A", "--", *(existing or ["."])],
+                 ["git", "commit", "-q", "-m", message])
+        for argv in steps:
+            if subprocess.call(argv, cwd=str(self.project)) != 0:
+                raise Stop(EXIT_FAILED,
+                           f"`{' '.join(argv[:2])}` failed (see git's message above). Fix it, "
+                           "then run `ailoop start` again: it carries on from here.")
         ui.say(f"Committed: {message}")
 
     # --------------------------------------------------------------- flow --
