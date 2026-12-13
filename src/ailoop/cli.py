@@ -109,23 +109,27 @@ def cmd_init(args) -> int:
 
 # ---------------------------------------------------------------------- new --
 
-INTERVIEW = """You are the Bootstrap Writer for this project. Your instructions are in
-loop/briefs/{kind}/PROJECT-INSTRUCTIONS.md: read that file now and follow everything
-below its first '---' line.
-
-The project knowledge those instructions refer to is in this folder:
-{files}
-
-Where the instructions assume claude.ai, do this instead:
-- Write the finished brief to BOOTSTRAP.md in the project root, not as an artifact.
-  Write no other file.
-- The loop kit is already installed in this project. The project interpreter, already
-  pinned into the hooks, is: {python}
-- In your close-out, the user runs `ailoop doctor` (and `ailoop doctor --live` the first
-  time on a machine) in place of `run_loop.py doctor`. Every other command is as the
-  setup guide gives it.
-
-Begin by asking me what I want to build."""
+# One paragraph per line: the terminal wraps them, so no hard breaks mid-sentence.
+INTERVIEW = (
+    "You are the Bootstrap Writer for this project. Your instructions are in "
+    "loop/briefs/{kind}/PROJECT-INSTRUCTIONS.md: read that file now and follow everything "
+    "below its first '---' line.\n"
+    "\n"
+    "The project knowledge those instructions refer to is in this folder:\n"
+    "{files}\n"
+    "\n"
+    "Where the instructions assume claude.ai, do this instead:\n"
+    "- Write the finished brief to BOOTSTRAP.md in the project root, not as an artifact. "
+    "Write no other file.\n"
+    "- The loop kit is already installed in this project. The project interpreter, already "
+    "pinned into the hooks, is: {python}\n"
+    "- In your close-out, the user runs `ailoop doctor` (and `ailoop doctor --live` the "
+    "first time on a machine) in place of `run_loop.py doctor`. Every other command is as "
+    "the setup guide gives it.\n"
+    "\n"
+    "Begin by asking me what I want to build."
+)
+INTERVIEW_MODEL, INTERVIEW_EFFORT = "opus", "high"
 
 
 def interview_prompt(project: Path, kind: str) -> str:
@@ -159,12 +163,11 @@ def cmd_new(args) -> int:
     if not cmd:
         raise Problem("Claude Code was not found. Run `ailoop init --claude bundled`, or "
                       "install Claude Code and put `claude` on PATH.")
-    role = claude.load_loop_config(project)["roles"]["harness"]
-    argv = cmd + ["--model", role["model"], "--effort", role.get("effort", "high"),
+    argv = cmd + ["--model", args.model, "--effort", args.effort,
                   interview_prompt(project, args.kind)]
     env = dict(os.environ, LOOP_STAGE="harness", LOOP_DRIVER="1")
     before = target.stat().st_mtime_ns if target.exists() else None
-    print(f"Starting the interview on {role['model']} ({role.get('effort', 'high')}). "
+    print(f"Starting the interview on {args.model} ({args.effort} effort). "
           "It ends by writing BOOTSTRAP.md; exit the session when it has.")
     try:
         subprocess.call(argv, cwd=str(project), env=env)
@@ -286,6 +289,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kind", choices=sorted(kit.KINDS), default="generic",
                    help="generic: applications; ml: modelling tools")
     p.add_argument("--template", action="store_true", help="copy the template instead of interviewing")
+    p.add_argument("--model", default=INTERVIEW_MODEL,
+                   help=f"model for the interview (default {INTERVIEW_MODEL}). The loop's "
+                        "own stages keep their routing in loop/loop.json")
+    p.add_argument("--effort", default=INTERVIEW_EFFORT,
+                   help=f"effort for the interview (default {INTERVIEW_EFFORT})")
     p.add_argument("--force", action="store_true", help="replace an existing BOOTSTRAP.md")
 
     p = sub.add_parser("key", help="the Anthropic API key the loop uses")

@@ -67,7 +67,7 @@ slashes.
 |---|---|
 | `claude` | Claude Code itself: the copy bundled with ailoop, run unchanged with your arguments. With the venv active, it is the Claude Code the loop uses. |
 | `ailoop init [DIR]` | Installs or upgrades the kit in a project, pins the current interpreter into the hooks, and points the driver at the bundled Claude Code. Safe to re-run. `--claude system` uses a Claude Code you installed separately (found on PATH) instead. |
-| `ailoop new [DIR]` | Starts an interview with Claude Code that ends by writing `BOOTSTRAP.md`. `--kind ml` for modelling tools, `--template` to copy the blank template instead. |
+| `ailoop new [DIR]` | Starts an interview with Claude Code, on Opus at high effort, that ends by writing `BOOTSTRAP.md`. `--model` and `--effort` change that; the loop's own stages keep the routing in `loop/loop.json`. `--kind ml` for modelling tools, `--template` to copy the blank template instead. |
 | `ailoop key set\|status\|clear [DIR]` | Stores your API key in the operating system's password store and points this project's Claude Code at it. `status` shows which credential Claude Code will use here. |
 | `ailoop doctor [DIR]` | Checks the installation, the Claude Code version and the credential, then runs the kit's own `doctor`. `--live` adds one tiny real call. |
 
@@ -153,16 +153,15 @@ re-install, the guard, the interview launch, key storage and the helper,
 credential reporting and doctor. They use a stand-in for `claude`. CI also
 runs the kit's own suite against the shipped copy.
 
-Checked on a real machine (WSL, Python 3.12): the bundled Claude Code runs,
-and `ailoop doctor` passes up to the live call.
+Checked on a real machine (WSL, Python 3.12, signed in with a Claude plan):
+the bundled Claude Code runs unattended (`ailoop doctor --live` passes) and
+interactively (`ailoop new` opens the interview).
 
 Not yet proven, so check these on your machine before you rely on them:
 
-1. The bundled Claude Code running the interactive `harness` and `new`
-   sessions (the SDK bundles it for programmatic use).
-2. `apiKeyHelper` on Windows: run `ailoop doctor --live` once after
-   `ailoop key set`.
-3. The live-fire test in the setup guide, as always.
+1. An API key through `apiKeyHelper` inside Claude Code: run
+   `ailoop doctor --live` once after `ailoop key set`.
+2. The live-fire test in the setup guide, as always.
 
 ## Versions
 

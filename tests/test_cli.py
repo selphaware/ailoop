@@ -176,20 +176,37 @@ def test_new_needs_the_kit(run):
     assert out.returncode == 3 and "ailoop init" in out.stdout
 
 
-def test_new_interviews_on_the_harness_model_in_the_harness_stage(run, project):
+def test_new_interviews_on_opus_in_the_harness_stage(run, project):
     record = run.tmp / "record.json"
     out = run.ailoop("new", project, "--kind", "ml", LOOP_CLAUDE_CMD=run.fake_claude(),
                      AILOOP_TEST_RECORD=record, AILOOP_TEST_WRITE_BOOTSTRAP=1)
     assert out.returncode == 0, out.stdout
     call = json.loads(record.read_text(encoding="utf-8"))
     argv = call["argv"]
-    assert argv[argv.index("--model") + 1] == "fable"
-    assert argv[argv.index("--effort") + 1] == "xhigh"
+    assert argv[argv.index("--model") + 1] == "opus"
+    assert argv[argv.index("--effort") + 1] == "high"
+    assert claude.load_loop_config(project)["roles"]["harness"]["model"] == "fable"  # routing untouched
     assert "loop/briefs/ML/PROJECT-INSTRUCTIONS.md" in argv[-1]
     assert "loop/briefs/ML/ML-GATE-PATTERNS.md" in argv[-1]
     assert sys.executable in argv[-1]
     assert call["LOOP_STAGE"] == "harness" and Path(call["cwd"]) == project
     assert (project / "BOOTSTRAP.md").is_file()
+
+
+def test_new_model_and_effort_can_be_chosen(run, project):
+    record = run.tmp / "record.json"
+    out = run.ailoop("new", project, "--model", "fable", "--effort", "xhigh",
+                     LOOP_CLAUDE_CMD=run.fake_claude(), AILOOP_TEST_RECORD=record,
+                     AILOOP_TEST_WRITE_BOOTSTRAP=1)
+    assert out.returncode == 0, out.stdout
+    argv = json.loads(record.read_text(encoding="utf-8"))["argv"]
+    assert argv[argv.index("--model") + 1] == "fable"
+    assert argv[argv.index("--effort") + 1] == "xhigh"
+
+
+def test_the_interview_prompt_has_no_breaks_mid_sentence(project):
+    for line in cli.interview_prompt(project, "generic").splitlines():
+        assert not line or line.startswith(("- ", "You ", "The ", "Where ", "Begin ")), line
 
 
 def test_new_reports_when_no_brief_was_written(run, project):
