@@ -17,26 +17,37 @@ from pathlib import Path
 
 from . import kit, ui
 
-# (model, effort, description). The first is the recommendation.
+# (model, description). The first is the recommendation.
 MODELS = [
-    ("fable", "xhigh", "Fable, xhigh effort: the strongest. Recommended, because every later "
-                       "stage builds on the brief. On a Claude plan it uses your allowance fastest."),
-    ("opus", "high", "Opus, high effort: strong and quicker; uses less of your allowance."),
-    ("sonnet", "medium", "Sonnet, medium effort: fastest and cheapest; fine for a small, "
-                         "well-understood project."),
+    ("fable", "Fable: the strongest. Recommended, because every later stage builds on the "
+              "brief. On a Claude plan it uses your allowance fastest."),
+    ("opus", "Opus: strong and quicker; uses less of your allowance."),
+    ("sonnet", "Sonnet: fastest and cheapest; fine for a small, well-understood project."),
 ]
-DEFAULT_EFFORT = {model: effort for model, effort, _ in MODELS}
+# Claude Code's effort levels, lowest first. Every current model supports all five.
+EFFORTS = [
+    ("low", "low: quickest, least thinking"),
+    ("medium", "medium"),
+    ("high", "high"),
+    ("xhigh", "xhigh: thinks hardest short of max. Recommended for the brief."),
+    ("max", "max: no limit on thinking; costs the most"),
+]
+DEFAULT_EFFORT = "xhigh"
 DONE_MARK = "BRIEF WRITTEN"
 CALL_TIMEOUT_MIN = 30
 
 
 def choose_model(model: str | None = None, effort: str | None = None) -> tuple[str, str]:
-    """The model and effort for the interview: as given, or from a menu."""
-    if model:
-        return model, effort or DEFAULT_EFFORT.get(model, "high")
-    index = ui.choose("Which model should write your brief?", [text for *_, text in MODELS])
-    chosen, default_effort, _ = MODELS[index]
-    return chosen, effort or default_effort
+    """The model and effort for the interview: as given, or each from a menu."""
+    if not model:
+        index = ui.choose("Which model should write your brief?", [text for _, text in MODELS])
+        model = MODELS[index][0]
+    if not effort:
+        default = [name for name, _ in EFFORTS].index(DEFAULT_EFFORT) + 1
+        index = ui.choose(f"What effort level for {model}? Higher thinks harder and costs more.",
+                          [text for _, text in EFFORTS], default=default)
+        effort = EFFORTS[index][0]
+    return model, effort
 
 
 # ------------------------------------------------------------------ prompts --

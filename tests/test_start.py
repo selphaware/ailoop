@@ -72,6 +72,7 @@ def test_from_an_empty_folder_to_a_reviewed_build(run):
         "y",                        # create a git repository
         "n",                        # the output is not a model or a score
         "",                         # model menu: the recommended one
+        "",                         # effort menu: xhigh
         "A deal totals report", "",  # the interview's first answer
         "",                         # the brief is right
         "y",                        # commit the kit and brief

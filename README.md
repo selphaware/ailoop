@@ -51,8 +51,8 @@ ailoop start
 
 1. **Set up**: a git repository, the kit, and the doctor's checks.
 2. **Write the brief**: an interview right there in the terminal. You pick the
-   model (Fable is recommended) and answer its questions; Claude Code writes
-   `BOOTSTRAP.md`.
+   model (Fable is recommended) and the effort (xhigh by default), then answer
+   its questions; Claude Code writes `BOOTSTRAP.md`.
 3. **Commit the brief.**
 4. **Design the judge**: the harness stage, a Claude Code session on Fable that
    builds the gate, the spec and the plans. You answer it there and `/exit`
@@ -79,7 +79,7 @@ slashes.
 | `ailoop start [DIR]` | The whole loop, one checkpoint at a time (above). `--model` and `--effort` choose the interview's model without the menu. |
 | `claude` | Claude Code itself: the copy bundled with ailoop, run unchanged with your arguments. With the venv active, it is the Claude Code the loop uses. |
 | `ailoop init [DIR]` | Installs or upgrades the kit in a project, pins the current interpreter into the hooks, and points the driver at the bundled Claude Code. Safe to re-run. `--claude system` uses a Claude Code you installed separately (found on PATH) instead. |
-| `ailoop new [DIR]` | Just the interview that writes `BOOTSTRAP.md`, held in the terminal: you choose the model (Fable recommended), answer, and Claude Code writes the file. `--chat` holds it inside a Claude Code session instead, `--template` copies the blank template, `--kind ml` is for modelling tools, and `--model` / `--effort` skip the menu. The loop's own stages keep their routing in `loop/loop.json`. |
+| `ailoop new [DIR]` | Just the interview that writes `BOOTSTRAP.md`, held in the terminal: you choose the model (Fable recommended) and the effort (xhigh by default), answer, and Claude Code writes the file. `--chat` holds it inside a Claude Code session instead, `--template` copies the blank template, `--kind ml` is for modelling tools, and `--model` / `--effort` skip the menu. The loop's own stages keep their routing in `loop/loop.json`. |
 | `ailoop key set\|status\|clear [DIR]` | Stores your API key in the operating system's password store and points this project's Claude Code at it. `status` shows which credential Claude Code will use here. |
 | `ailoop doctor [DIR]` | Checks the installation, the Claude Code version and the credential, then runs the kit's own `doctor`. `--live` adds one tiny real call. |
 

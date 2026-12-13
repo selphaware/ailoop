@@ -176,15 +176,27 @@ def test_new_needs_the_kit(run):
     assert out.returncode == 3 and "ailoop init" in out.stdout
 
 
-def test_the_model_menu_recommends_fable(monkeypatch, capsys):
-    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+def answering(monkeypatch, *answers):
+    replies = iter(answers)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
+
+
+def test_the_menus_recommend_fable_at_xhigh(monkeypatch, capsys):
+    answering(monkeypatch, "", "")
     assert interview.choose_model() == ("fable", "xhigh")
     shown = capsys.readouterr().out
     assert "1) Fable" in shown and "Recommended" in shown
-    monkeypatch.setattr("builtins.input", lambda prompt="": "2")
-    assert interview.choose_model() == ("opus", "high")
-    assert interview.choose_model("sonnet") == ("sonnet", "medium")
-    assert interview.choose_model("opus", "max") == ("opus", "max")
+    assert "4) xhigh" in shown and "5) max" in shown
+
+
+def test_the_effort_menu_follows_any_model_and_defaults_to_xhigh(monkeypatch):
+    answering(monkeypatch, "2", "")
+    assert interview.choose_model() == ("opus", "xhigh")
+    answering(monkeypatch, "3", "3")
+    assert interview.choose_model() == ("sonnet", "high")
+    answering(monkeypatch, "5")
+    assert interview.choose_model("opus") == ("opus", "max")
+    assert interview.choose_model("opus", "low") == ("opus", "low")       # no menus at all
 
 
 def test_new_chat_holds_the_interview_inside_claude_code(run, project):
@@ -196,7 +208,7 @@ def test_new_chat_holds_the_interview_inside_claude_code(run, project):
     call = json.loads(record.read_text(encoding="utf-8"))
     argv = call["argv"]
     assert argv[argv.index("--model") + 1] == "opus"
-    assert argv[argv.index("--effort") + 1] == "high"
+    assert argv[argv.index("--effort") + 1] == "xhigh"
     assert "-p" not in argv
     assert "loop/briefs/ML/PROJECT-INSTRUCTIONS.md" in argv[-1]
     assert "loop/briefs/ML/ML-GATE-PATTERNS.md" in argv[-1]
@@ -232,7 +244,7 @@ WRITER = [
 
 def test_the_interview_happens_here_and_claude_code_writes_the_brief(run, project):
     env = run.scripted({"harness:*:*": WRITER})
-    answers = "\n" "A deal totals report\n\n" "1. data/deals.csv\n2. the sum\n\n" "\n"
+    answers = "\n\n" "A deal totals report\n\n" "1. data/deals.csv\n2. the sum\n\n" "\n"
     out = run.ailoop("new", project, stdin=answers, **env)
     assert out.returncode == 0, out.stdout
     assert "What do you want to build?" in out.stdout and "Which file holds" in out.stdout
@@ -252,7 +264,7 @@ def test_changes_can_be_asked_for_after_the_brief_is_written(run, project):
     env = run.scripted({"harness:*:*": WRITER[:1] + WRITER[2:] + [
         {"result": "Done: weekly now.\nBRIEF WRITTEN", "write": {"BOOTSTRAP.md": "# Weekly\n"}}]})
     answers = "A report\n\n" "Make it weekly\n\n" "\n"
-    out = run.ailoop("new", project, "--model", "opus", stdin=answers, **env)
+    out = run.ailoop("new", project, "--model", "opus", "--effort", "high", stdin=answers, **env)
     assert out.returncode == 0, out.stdout
     assert (project / "BOOTSTRAP.md").read_text(encoding="utf-8") == "# Weekly\n"
     assert run.calls()[-1]["prompt"] == "Make it weekly"
@@ -260,7 +272,7 @@ def test_changes_can_be_asked_for_after_the_brief_is_written(run, project):
 
 def test_quitting_before_the_brief_is_written(run, project):
     env = run.scripted({"harness:*:*": WRITER})
-    out = run.ailoop("new", project, "--model", "opus", stdin="/quit\n", **env)
+    out = run.ailoop("new", project, "--model", "opus", "--effort", "high", stdin="/quit\n", **env)
     assert out.returncode == 1 and "No BOOTSTRAP.md" in out.stdout
     assert len(run.calls()) == 1
 
@@ -268,7 +280,7 @@ def test_quitting_before_the_brief_is_written(run, project):
 def test_not_signed_in_says_how_to_sign_in(run, project):
     env = run.scripted({"harness:*:*": [
         {"is_error": True, "result": "Not logged in · Please run /login", "turns": 0, "cost": 0}]})
-    out = run.ailoop("new", project, "--model", "opus", **env)
+    out = run.ailoop("new", project, "--model", "opus", "--effort", "high", **env)
     assert out.returncode == 1
     assert "not signed in" in out.stdout and "/login" in out.stdout and "ailoop key set" in out.stdout
 
@@ -276,7 +288,7 @@ def test_not_signed_in_says_how_to_sign_in(run, project):
 def test_an_error_from_claude_code_is_shown(run, project):
     env = run.scripted({"harness:*:*": [
         {"is_error": True, "result": "Overloaded, try later", "turns": 0, "cost": 0}]})
-    out = run.ailoop("new", project, "--model", "opus", stdin="n\n", **env)
+    out = run.ailoop("new", project, "--model", "opus", "--effort", "high", stdin="n\n", **env)
     assert out.returncode == 1 and "could not reply: Overloaded" in out.stdout
 
 
