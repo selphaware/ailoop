@@ -175,3 +175,69 @@ def test_an_identity_can_be_kept_to_this_repository(run):
     assert "Saved for this repository" in out.stdout
     assert "Ada" not in run.gitconfig.read_text(encoding="utf-8")
     assert run.git(root, "config", "--local", "user.name").stdout.strip() == "Ada Lovelace"
+
+
+# ------------------------------------------------- the browser a gate drives --
+
+def browser_flow(run, monkeypatch, brief, answers, starts, importable=False):
+    from ailoop import start
+    root = run.tmp / "proj"
+    root.mkdir(exist_ok=True)
+    (root / "BOOTSTRAP.md").write_text(brief, encoding="utf-8")
+    flow = start.Flow(root)
+    calls = []
+    monkeypatch.setattr(flow, "visible", lambda argv: calls.append(argv[1:] if argv[0] != "sudo"
+                                                                    else ["sudo", *argv[2:]]) or 0)
+    monkeypatch.setattr(flow, "importable", lambda module: importable)
+    results = iter(starts)
+    monkeypatch.setattr(flow, "browser_starts", lambda: next(results))
+    replies = iter(answers)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
+    return flow, calls
+
+
+def test_no_browser_no_questions(run, monkeypatch):
+    flow, calls = browser_flow(run, monkeypatch, "# A CLI\n", [], [])
+    flow.browser()
+    assert calls == []
+
+
+def test_a_browser_gate_gets_playwright_and_chromium_on_a_yes(run, monkeypatch):
+    flow, calls = browser_flow(run, monkeypatch, "The gate uses Playwright.\n", ["y"], [(True, "")])
+    flow.browser()
+    assert calls == [["-m", "pip", "install", "playwright"],
+                     ["-m", "playwright", "install", "chromium"]]
+    assert flow.notes()["browser"] == "ready"
+
+
+def test_on_linux_missing_libraries_are_installed_with_sudo(run, monkeypatch):
+    from ailoop import start
+    monkeypatch.setattr(start.sys, "platform", "linux")
+    flow, calls = browser_flow(run, monkeypatch, "playwright\n", ["y", "y"],
+                               [(False, "libnss3.so: cannot open"), (True, "")])
+    flow.browser()
+    assert calls[-1] == ["sudo", "-m", "playwright", "install-deps", "chromium"]
+
+
+def test_declining_the_browser_stops_before_the_harness(run, monkeypatch):
+    from ailoop import start
+    flow, calls = browser_flow(run, monkeypatch, "playwright\n", ["n"], [])
+    with pytest.raises(start.Stop) as stop:
+        flow.browser()
+    assert stop.value.code == 0 and calls == []
+
+
+def test_a_browser_that_still_will_not_start_says_what_to_run(run, monkeypatch):
+    from ailoop import start
+    monkeypatch.setattr(start.sys, "platform", "darwin")
+    flow, calls = browser_flow(run, monkeypatch, "playwright\n", ["y"], [(False, "boom")])
+    with pytest.raises(start.Stop) as stop:
+        flow.browser()
+    assert stop.value.code == 1 and "boom" in stop.value.message and "install-deps" in stop.value.message
+
+
+def test_a_ready_browser_is_not_installed_twice(run, monkeypatch):
+    flow, calls = browser_flow(run, monkeypatch, "playwright\n", [], [], importable=True)
+    flow.remember(browser="ready")
+    flow.browser()
+    assert calls == []

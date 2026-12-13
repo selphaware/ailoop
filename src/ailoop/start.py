@@ -262,6 +262,63 @@ class Flow:
             raise Stop(EXIT_OK, "No brief yet. " + STOPPED)
         self.remember(kind=kind)
 
+    # ------------------------------------------------------------ browser --
+
+    def visible(self, argv) -> int:
+        """Run a command in the person's terminal; its output shows as it happens."""
+        ui.say("    $ " + " ".join(argv))
+        return subprocess.call(argv, cwd=str(self.project))
+
+    def importable(self, module: str) -> bool:
+        return subprocess.run([self.python, "-c", f"import {module}"],
+                              capture_output=True).returncode == 0
+
+    def needs_browser(self) -> bool:
+        for rel in ("BOOTSTRAP.md", "verify/smoke_test.py", "spec.md"):
+            try:
+                if "playwright" in (self.project / rel).read_text(encoding="utf-8",
+                                                                  errors="replace").lower():
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def browser_starts(self) -> tuple[bool, str]:
+        probe = ("from playwright.sync_api import sync_playwright\n"
+                 "with sync_playwright() as p:\n"
+                 "    p.chromium.launch().close()\n")
+        result = subprocess.run([self.python, "-c", probe], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=180)
+        return result.returncode == 0, (result.stderr or result.stdout).strip()[-600:]
+
+    def browser(self) -> None:
+        """The gate drives a browser: install Playwright and Chromium, once, on a yes."""
+        if not self.needs_browser():
+            return
+        if self.notes().get("browser") == "ready" and self.importable("playwright"):
+            return
+        ui.say("This project's gate drives a web browser, so it needs Playwright and Chromium "
+               "in this Python (about 200 MB to download).")
+        if ui.ask("Install them now?", "Yn", eof="n") != "y":
+            raise Stop(EXIT_OK, "The gate can't run without a browser. " + STOPPED)
+        if self.visible([self.python, "-m", "pip", "install", "playwright"]) != 0:
+            raise Stop(EXIT_FAILED, "pip could not install Playwright (see above).")
+        if self.visible([self.python, "-m", "playwright", "install", "chromium"]) != 0:
+            raise Stop(EXIT_FAILED, "Playwright could not download Chromium (see above).")
+        works, detail = self.browser_starts()
+        if not works and sys.platform.startswith("linux"):
+            ui.say("Chromium needs some system libraries that aren't installed yet. Installing "
+                   "them uses sudo, which asks for your Linux password.")
+            if ui.ask("Install them now?", "Yn", eof="n") == "y":
+                self.visible(["sudo", self.python, "-m", "playwright", "install-deps", "chromium"])
+                works, detail = self.browser_starts()
+        if not works:
+            raise Stop(EXIT_FAILED, "Chromium still doesn't start:\n    " + detail.replace(
+                "\n", "\n    ") + f"\nOn Linux: sudo {self.python} -m playwright install-deps "
+                "chromium. Then run `ailoop start` again.")
+        self.remember(browser="ready")
+        ui.say("Playwright and Chromium are ready.")
+
     def commit_brief(self) -> None:
         if self.judge_built():
             ui.say("The judge exists already, so this commit waits until you've checked it.")
@@ -270,6 +327,7 @@ class Flow:
                     "Commit the kit and the brief, as the starting point everything is built from:")
 
     def design(self) -> None:
+        self.browser()
         if self.judge_built():
             ui.say("The judge exists: verify/smoke_test.py and plan/tasks.json.")
             return
@@ -290,6 +348,7 @@ class Flow:
                    "verify/smoke_test.py or plan/tasks.json yet.")
 
     def check(self) -> None:
+        self.browser()          # the harness may have chosen a browser gate on its own
         if self.notes().get("judge_checked") == self.judge_hash():
             ui.say("Already checked, and unchanged since.")
             return

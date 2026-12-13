@@ -37,7 +37,7 @@ Claude Code itself comes with ailoop: nothing else to install. See
 mkdir D:\sandbox\myproject; cd D:\sandbox\myproject
 python -m venv A:\envs\myproject
 A:\envs\myproject\Scripts\Activate.ps1
-python -m pip install ailoop          # add ailoop[browser] if the gate drives a browser
+python -m pip install ailoop
 
 # 2. Sign in, once per machine
 claude                                # type /login, sign in, then /exit
@@ -57,7 +57,9 @@ ailoop start
 3. **Commit the brief.**
 4. **Design the judge**: the harness stage, a Claude Code session on Fable that
    builds the gate, the spec and the plans. You answer it there and `/exit`
-   when it has finished.
+   when it has finished. If the gate drives a web browser, ailoop first offers
+   to install Playwright and Chromium into the venv (on Linux, plus Chromium's
+   system libraries through `sudo`, which asks for your password).
 5. **Check the judge**: the failure-mode matrix, the routing and the doctor,
    then the live-fire test in a plain Claude Code session.
 6. **Commit the judge.**

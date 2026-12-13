@@ -446,3 +446,9 @@ def test_bold_is_rendered_or_dropped():
     from ailoop import ui
     assert ui.render("**F1:** rules", tty=False) == "F1: rules"
     assert ui.render("**F1:** rules", tty=True) == "\x1b[1mF1:\x1b[0m rules"
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_the_writer_is_told_not_to_ask_for_installs(project, terminal):
+    text = interview.opening(project, "generic", sys.executable, terminal)
+    assert "Don't ask the user to install anything" in text and "Playwright and Chromium" in text
