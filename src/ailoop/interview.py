@@ -18,21 +18,24 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import kit, ui
+from . import ceiling, kit, ui
 
-# (model, description). The first is the recommendation.
+# (model, description). The first is the recommendation. The choice is also the
+# project's ceiling: see ceiling.py.
 MODELS = [
     ("fable", "Fable: the strongest. Recommended, because every later stage builds on the "
               "brief. On a Claude plan it uses your allowance fastest."),
-    ("opus", "Opus: strong and quicker; uses less of your allowance."),
-    ("sonnet", "Sonnet: fastest and cheapest; fine for a small, well-understood project."),
+    ("opus", "Opus: strong and quicker; uses less of your allowance. No stage will use Fable."),
+    ("sonnet", "Sonnet: fastest and cheapest; fine for a small, well-understood project. No "
+               "stage will use Opus or Fable."),
 ]
 # Claude Code's effort levels, lowest first. Every current model supports all five.
 EFFORTS = [
     ("low", "low: quickest, least thinking"),
     ("medium", "medium"),
     ("high", "high"),
-    ("xhigh", "xhigh: thinks hardest short of max. Recommended for the brief."),
+    ("xhigh", "xhigh: thinks hardest short of max. Recommended: the highest any stage uses "
+              "by default."),
     ("max", "max: no limit on thinking; costs the most"),
 ]
 DEFAULT_EFFORT = "xhigh"
@@ -40,17 +43,39 @@ DONE_MARK = "BRIEF WRITTEN"
 CALL_TIMEOUT_MIN = 30
 
 
-def choose_model(model: str | None = None, effort: str | None = None) -> tuple[str, str]:
-    """The model and effort for the interview: as given, or each from a menu."""
+def choose_model(model: str | None = None, effort: str | None = None,
+                 brief: bool = True) -> tuple[str, str]:
+    """The model and effort: as given, or each from a menu.
+
+    They write the brief (when ``brief``) and are the project's ceiling: no
+    stage uses a stronger model or a higher effort.
+    """
     if not model:
-        index = ui.choose("Which model should write your brief?", [text for _, text in MODELS])
+        question = ("Which model should write your brief? It is also the strongest model "
+                    "any stage of this project will use." if brief else
+                    "Which is the strongest model any stage of this project may use?")
+        index = ui.choose(question, [text for _, text in MODELS])
         model = MODELS[index][0]
     if not effort:
         default = [name for name, _ in EFFORTS].index(DEFAULT_EFFORT) + 1
-        index = ui.choose(f"What effort level for {model}? Higher thinks harder and costs more.",
-                          [text for _, text in EFFORTS], default=default)
+        question = (f"What effort level for {model}? It is also the highest effort any stage "
+                    "will use. Higher thinks harder and costs more." if brief else
+                    "What is the highest effort any stage may use? Higher thinks harder "
+                    "and costs more.")
+        index = ui.choose(question, [text for _, text in EFFORTS], default=default)
         effort = EFFORTS[index][0]
     return model, effort
+
+
+def ceiling_line(project: Path) -> str:
+    """What the writer is told about the ceiling, if the project has one."""
+    cap = ceiling.read(project)
+    if not cap:
+        return ""
+    return ("- The user chose {0} at {1} effort as this project's ceiling: no stage may use a "
+            "stronger model or a higher effort, and loop/loop.json already routes every stage "
+            "within it. Where the brief names the model a stage runs on, take it from "
+            "loop/loop.json, and never name a model above {0}.\n").format(*cap)
 
 
 # ------------------------------------------------------------------ prompts --
@@ -87,6 +112,7 @@ def opening(project: Path, kind: str, python: str, terminal: bool = True) -> str
             "- Don't ask the user to install anything or to run commands. Name what the project "
             "needs in the brief instead: ailoop installs Playwright and Chromium itself before the "
             "harness stage when the gate drives a browser, and the harness stage checks the rest.\n"
+            + ceiling_line(project) +
             "- The loop kit is already installed in this project. The project interpreter, already "
             f"pinned into the hooks, is: {python}\n"
             "- In your close-out, the user runs `ailoop doctor` (and `ailoop doctor --live` the "
@@ -112,6 +138,7 @@ def opening(project: Path, kind: str, python: str, terminal: bool = True) -> str
         f"and end your reply with a line that says exactly: {DONE_MARK}\n"
         "- If the user then asks for changes, update BOOTSTRAP.md and end your reply with "
         f"{DONE_MARK} again.\n"
+        + ceiling_line(project) +
         "- The loop kit is already installed in this project. The project interpreter, already "
         f"pinned into the hooks, is: {python}\n"
         "- Leave the list of next commands out of your close-out: ailoop takes the user "

@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import claude, interview, kit, ui
+from . import ceiling, claude, interview, kit, ui
 
 EXIT_OK, EXIT_FAILED, EXIT_STOPPED, EXIT_PROBLEM = 0, 1, 2, 3
 STOPPED = "Stopped. Run `ailoop start` again when you're ready: it carries on from here."
@@ -251,18 +251,48 @@ class Flow:
         if target.is_file():
             if self.judge_built():
                 ui.say("Using BOOTSTRAP.md: the judge has already been built from it.")
+                self.keep_ceiling()
                 return
             ui.say("BOOTSTRAP.md already exists.")
             if ui.ask("Use it as it is? (n: write a new one)", "Yn", eof="y") == "y":
+                self.keep_ceiling()
                 return
         kind = "ml" if ui.ask("Is the main output a model, a score or a statistical result?",
                               "yN", eof="n") == "y" else "generic"
         model, effort = interview.choose_model(self.model, self.effort)
+        self.set_ceiling(model, effort)
         ok = interview.run(self.project, self.claude_cmd(), model, effort, kind, self.python,
                            self.config().get("permission_mode", "auto"), self.verbose)
         if not ok or not target.is_file():
             raise Stop(EXIT_OK, "No brief yet. " + STOPPED)
         self.remember(kind=kind)
+
+    def set_ceiling(self, model: str, effort: str) -> None:
+        try:
+            ceiling.settle(self.project, model, effort, ui.say)
+        except ValueError as exc:
+            raise Stop(EXIT_PROBLEM, str(exc))
+
+    def keep_ceiling(self) -> None:
+        """An existing brief: show the ceiling, or ask for one if there is none yet."""
+        cap = ceiling.read(self.project)
+        if cap and not (self.model or self.effort):
+            above = ceiling.violations(self.config())
+            if not above:
+                ui.say(f"Ceiling: {cap[0]} at {cap[1]} effort (loop/loop.json).")
+                return
+            ui.say(f"The ceiling is {cap[0]} at {cap[1]} effort, but loop/loop.json has stages "
+                   "above it: " + "; ".join(above) + ".")
+            if ui.ask("Lower them to the ceiling?", "Yn", eof="n") != "y":
+                raise Stop(EXIT_OK, STOPPED)
+            self.set_ceiling(*cap)
+            return
+        if not cap:
+            ui.say("This project has no ceiling yet: the strongest model and the highest effort "
+                   "any stage may use.")
+        model, effort = interview.choose_model(self.model or (cap and cap[0]),
+                                               self.effort or (cap and cap[1]), brief=False)
+        self.set_ceiling(model, effort)
 
     # ------------------------------------------------------------ browser --
 

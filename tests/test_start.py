@@ -39,10 +39,12 @@ def notes(root) -> dict:
     return json.loads((root / "loop/state/ailoop.json").read_text(encoding="utf-8"))
 
 
-def prepared(run, kc, judge=True):
-    """A committed project with the kit, a brief and (optionally) a judge."""
+def prepared(run, kc, judge=True, ceiling=True):
+    """A committed project with the kit, a brief, a ceiling and (optionally) a judge."""
     root = run.tmp / "proj"
     assert run.ailoop("init", root).returncode == 0
+    if ceiling:
+        assert run.ailoop("ceiling", root, "--model", "fable", "--effort", "xhigh").returncode == 0
     assert run.git(root, "init").returncode == 0
     (root / "BOOTSTRAP.md").write_text("# Brief\n", encoding="utf-8")
     if judge:
@@ -95,6 +97,7 @@ def test_from_an_empty_folder_to_a_reviewed_build(run):
     assert stages[:4] == ["harness", "harness", "harness", ""]                  # interview x2, harness, live-fire
     assert {"tests", "build", "review"} <= set(stages)
     assert run.calls()[0]["model"] == "fable" and "-p" in run.calls()[0]["argv"]
+    assert "Ceiling: fable at xhigh effort" in out.stdout
     assert "-p" not in run.calls()[2]["argv"]                                   # the harness is interactive
     for shown in ("Step 1 of 7", "failure-mode matrix", "live-fire test", "reviewer said SHIP"):
         assert shown in out.stdout
@@ -135,6 +138,70 @@ def test_declining_the_harness_stops_cleanly(run):
     out = run.ailoop("start", root, stdin="y\nn\n", **env)        # use the brief; not now
     assert out.returncode == 0, out.stdout
     assert "Stopped." in out.stdout and run.calls() == []
+
+
+def test_the_model_chosen_for_the_brief_is_the_ceiling_for_every_stage(run):
+    root = run.tmp / "proj"
+    env = run.scripted({"harness:*:*": [
+        {"result": "What do you want to build?"},
+        {"result": "Done.\nBRIEF WRITTEN", "write": {"BOOTSTRAP.md": "# Brief\n"}},
+        {},                                   # the harness session ends without a judge
+    ]})
+    answers = "\n".join([
+        "y",                        # create a git repository
+        "n",                        # not a model or a score
+        "2",                        # Opus
+        "4",                        # xhigh
+        "A deal totals report", "",
+        "",                         # the brief is right
+        "y",                        # commit the kit and brief
+        "y",                        # start the harness session
+        "n",                        # not again
+    ]) + "\n"
+    out = run.ailoop("start", root, stdin=answers, **env)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "It is also the strongest model any stage of this project will use." in out.stdout
+    assert "harness: model fable -> opus" in out.stdout
+    assert "Next, opus (xhigh effort) designs the judge" in out.stdout
+    interview_call, _, harness_call = run.calls()
+    assert (interview_call["model"], interview_call["effort"]) == ("opus", "xhigh")
+    assert "never name a model above opus" in interview_call["prompt"]
+    argv = harness_call["argv"]
+    assert argv[argv.index("--model") + 1] == "opus" and argv[argv.index("--effort") + 1] == "xhigh"
+    committed = json.loads(run.git(root, "show", "HEAD:loop/loop.json").stdout)
+    assert committed["_ailoop_ceiling"]["model"] == "opus"
+    assert {committed["roles"][r]["model"] for r in ("harness", "review", "diagnose")} == {"opus"}
+
+
+def test_a_brief_from_before_the_ceiling_is_asked_for_one_once(run):
+    kc = kit_fixtures()
+    root = prepared(run, kc, judge=False, ceiling=False)
+    out = run.ailoop("start", root, stdin="y\n3\n3\nn\nn\n", **run.scripted({}))
+    # use the brief; Sonnet; high; don't commit; not the harness yet
+    assert "This project has no ceiling yet" in out.stdout
+    assert "Ceiling: sonnet at high effort" in out.stdout
+    assert routing_of(root)["harness"] == ("sonnet", "high")
+    again = run.ailoop("start", root, stdin="y\nn\nn\n", **run.scripted({}))
+    assert "no ceiling yet" not in again.stdout and "Ceiling: sonnet at high effort" in again.stdout
+
+
+def test_a_stage_edited_above_the_ceiling_is_caught_at_the_start(run):
+    kc = kit_fixtures()
+    root = prepared(run, kc, judge=False)
+    path = root / "loop" / "loop.json"
+    run.ailoop("ceiling", root, "--model", "opus", "--effort", "high")
+    path.write_text(path.read_text(encoding="utf-8").replace('"routine": { "model": "sonnet"',
+                                                             '"routine": { "model": "fable"'),
+                    encoding="utf-8")
+    out = run.ailoop("start", root, stdin="y\ny\n", **run.scripted({}))   # use the brief; lower them
+    assert "has stages above it: routine model fable" in out.stdout
+    assert routing_of(root)["routine"][0] == "opus"
+
+
+def routing_of(root):
+    cfg = json.loads((root / "loop" / "loop.json").read_text(encoding="utf-8"))
+    return {name: (e["model"], e.get("effort")) for section in ("roles", "tiers")
+            for name, e in cfg[section].items()}
 
 
 def test_the_placeholder_for_the_live_fire_test_is_a_real_code_file(run):

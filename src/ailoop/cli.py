@@ -1,4 +1,4 @@
-"""The ailoop command line: start, init, new, key, doctor.
+"""The ailoop command line: start, init, new, ceiling, key, doctor.
 
 `ailoop start` takes a project through the whole loop, one checkpoint at a
 time. Every stage of the loop itself still runs through the kit's own driver,
@@ -17,7 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import __version__, auth, claude, interview, kit, start
+from . import __version__, auth, ceiling, claude, interview, kit, start
 from .kit import in_venv, interpreter_problem
 
 EXIT_OK, EXIT_FAILED, EXIT_PROBLEM = 0, 1, 3
@@ -114,6 +114,10 @@ def cmd_new(args) -> int:
         raise Problem("Claude Code was not found. Run `ailoop init --claude bundled`, or "
                       "install Claude Code and put `claude` on PATH.")
     model, effort = interview.choose_model(args.model, args.effort)
+    try:
+        ceiling.settle(project, model, effort)
+    except ValueError as exc:
+        raise Problem(str(exc))
     before = target.stat().st_mtime_ns if target.exists() else None
     if args.chat:
         print(f"Starting the interview in Claude Code on {model} ({effort} effort). It ends by "
@@ -130,6 +134,40 @@ def cmd_new(args) -> int:
         return EXIT_FAILED
     print("\nBOOTSTRAP.md is written. Next: commit it, then run the harness stage; "
           "or run `ailoop start` to be taken through the rest.")
+    return EXIT_OK
+
+
+# ------------------------------------------------------------------ ceiling --
+
+def cmd_ceiling(args) -> int:
+    project = project_path(args.project)
+    require_kit(project)
+    if args.model or args.effort:
+        cap = ceiling.read(project)
+        model, effort = interview.choose_model(args.model or (cap and cap[0]),
+                                               args.effort or (cap and cap[1]), brief=False)
+        try:
+            ceiling.settle(project, model, effort)
+        except ValueError as exc:
+            raise Problem(str(exc))
+        print("Commit loop/loop.json before the next stage runs: `ailoop start` offers to.")
+        return EXIT_OK
+    cfg = claude.load_loop_config(project)
+    cap = ceiling.current(cfg)
+    if cap:
+        print(f"Ceiling: {cap[0]} at {cap[1]} effort. No stage uses a stronger model or a "
+              "higher effort.")
+    else:
+        print("No ceiling yet: each stage uses the model in loop/loop.json. Set one with "
+              "`ailoop ceiling --model MODEL --effort EFFORT`.")
+    print("Each stage, from loop/loop.json:")
+    for line in ceiling.table(cfg):
+        print("    " + line)
+    above = ceiling.violations(cfg)
+    if above:
+        print("Above the ceiling (edited by hand?): " + "; ".join(above) + ". Run "
+              f"`ailoop ceiling --model {cap[0]} --effort {cap[1]}` to lower them again.")
+        return EXIT_FAILED
     return EXIT_OK
 
 
@@ -220,6 +258,16 @@ def cmd_doctor(args) -> int:
     for line in auth.describe(project):
         print(f"       {line}")
 
+    cfg = claude.load_loop_config(project)
+    cap, above = ceiling.current(cfg), ceiling.violations(cfg)
+    if above:
+        note("FAIL", f"stages above the ceiling ({cap[0]}, {cap[1]} effort): " + "; ".join(above)
+             + f". Run: ailoop ceiling --model {cap[0]} --effort {cap[1]}")
+    elif cap:
+        note("ok", f"ceiling: {cap[0]} at {cap[1]} effort; every stage is within it")
+    else:
+        note("ok", "no ceiling set: each stage uses the model in loop/loop.json")
+
     print()
     run = [sys.executable, str(project / "loop" / "run_loop.py"), "doctor"]
     rc = subprocess.call(run + (["--live"] if args.live else []), cwd=str(project))
@@ -240,8 +288,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("start", help="take a project through the whole loop, stopping for you "
                                      "at each checkpoint (run it again to carry on)")
     p.add_argument("project", nargs="?", default=".")
-    p.add_argument("--model", help="model for the brief interview (default: ask, recommending fable)")
-    p.add_argument("--effort", help="effort for the brief interview (default: ask, recommending xhigh)")
+    p.add_argument("--model", help="model for the brief interview, and the strongest any stage "
+                                   "uses (default: ask, recommending fable)")
+    p.add_argument("--effort", help="effort for the brief interview, and the highest any stage "
+                                    "uses (default: ask, recommending xhigh)")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="show what Claude Code is doing during the interview")
 
@@ -257,14 +307,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kind", choices=sorted(kit.KINDS), default="generic",
                    help="generic: applications; ml: modelling tools")
     p.add_argument("--template", action="store_true", help="copy the template instead of interviewing")
-    p.add_argument("--model", help="model for the interview (default: ask, recommending fable). "
-                                   "The loop's own stages keep their routing in loop/loop.json")
-    p.add_argument("--effort", help="effort for the interview (default: ask, recommending xhigh)")
+    p.add_argument("--model", help="model for the interview, and the strongest any stage uses "
+                                   "(default: ask, recommending fable)")
+    p.add_argument("--effort", help="effort for the interview, and the highest any stage uses "
+                                    "(default: ask, recommending xhigh)")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="show what Claude Code is doing: files read and written, commands run")
     p.add_argument("--chat", action="store_true",
                    help="hold the interview inside a Claude Code session instead of here")
     p.add_argument("--force", action="store_true", help="replace an existing BOOTSTRAP.md")
+
+    p = sub.add_parser("ceiling", help="show or set the strongest model and highest effort "
+                                       "any stage may use")
+    p.add_argument("project", nargs="?", default=".")
+    p.add_argument("--model", help="the strongest model any stage may use: fable, opus, sonnet "
+                                   "or haiku")
+    p.add_argument("--effort", help="the highest effort any stage may use: low, medium, high, "
+                                    "xhigh or max")
 
     p = sub.add_parser("key", help="the Anthropic API key the loop uses")
     key_sub = p.add_subparsers(dest="key_command", required=True)
@@ -290,8 +349,8 @@ def main(argv=None) -> int:
         except (AttributeError, ValueError):
             pass
     args = build_parser().parse_args(argv)
-    handler = {"start": cmd_start, "init": cmd_init, "new": cmd_new, "key": cmd_key,
-               "doctor": cmd_doctor}[args.command]
+    handler = {"start": cmd_start, "init": cmd_init, "new": cmd_new, "ceiling": cmd_ceiling,
+               "key": cmd_key, "doctor": cmd_doctor}[args.command]
     try:
         return handler(args)
     except (Problem, kit.KitMissing) as exc:

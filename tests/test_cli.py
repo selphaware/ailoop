@@ -214,7 +214,7 @@ def test_new_chat_holds_the_interview_inside_claude_code(run, project):
     assert "loop/briefs/ML/ML-GATE-PATTERNS.md" in argv[-1]
     assert sys.executable in argv[-1]
     assert call["LOOP_STAGE"] == "harness" and Path(call["cwd"]) == project
-    assert claude.load_loop_config(project)["roles"]["harness"]["model"] == "fable"  # routing untouched
+    assert claude.load_loop_config(project)["roles"]["harness"]["model"] == "opus"   # the ceiling
 
 
 @pytest.mark.parametrize("terminal", [True, False])
