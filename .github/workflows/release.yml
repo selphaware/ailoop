@@ -1,0 +1,59 @@
+# Publishes to TestPyPI or PyPI, only when you run it by hand from the Actions
+# tab ("Run workflow"). Uses PyPI Trusted Publishing: no API token is stored
+# anywhere. One-time setup is in RELEASING.md; until it is done, the publish
+# step fails and nothing is uploaded.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      index:
+        description: "Where to publish"
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and check
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python -m twine check dist/*
+
+      - name: Install the wheel and run both test suites
+        run: |
+          python -m pip install dist/*.whl
+          python -m pytest tests -q
+          python -m pytest vendor/ailoop-engineering/kit/tests -q
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ailoop-dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.index }}
+    permissions:
+      id-token: write          # Trusted Publishing; nothing else
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ailoop-dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: ${{ inputs.index == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}

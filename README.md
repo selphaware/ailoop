@@ -145,6 +145,17 @@ Each ailoop release ships one commit of ailoop-engineering, recorded in
 `src/ailoop/_kitref.py` and in each project's `loop/KIT_VERSION`. Changes to
 the kit are made in ailoop-engineering first; see [RELEASING.md](RELEASING.md).
 
+## Installing before a PyPI release
+
+Straight from GitHub (needs git, and access to the repository while it is
+private):
+
+```bash
+pip install "ailoop @ git+https://github.com/selphaware/ailoop"
+```
+
+pip fetches the kit submodule and builds the wheel itself.
+
 ## Development
 
 ```bash
