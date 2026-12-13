@@ -124,7 +124,7 @@ def cmd_new(args) -> int:
             raise Problem(f"could not start Claude Code ({cmd[0]}): {exc}")
     else:
         mode = claude.load_loop_config(project).get("permission_mode", "auto")
-        interview.run(project, cmd, model, effort, args.kind, sys.executable, mode)
+        interview.run(project, cmd, model, effort, args.kind, sys.executable, mode, args.verbose)
     if not target.is_file() or target.stat().st_mtime_ns == before:
         print("No BOOTSTRAP.md was written. Run `ailoop new` again, or `ailoop new --template`.")
         return EXIT_FAILED
@@ -137,7 +137,7 @@ def cmd_new(args) -> int:
 
 def cmd_start(args) -> int:
     project = project_path(args.project)
-    return start.Flow(project, args.model, args.effort).run()
+    return start.Flow(project, args.model, args.effort, args.verbose).run()
 
 
 # ---------------------------------------------------------------------- key --
@@ -241,7 +241,9 @@ def build_parser() -> argparse.ArgumentParser:
                                      "at each checkpoint (run it again to carry on)")
     p.add_argument("project", nargs="?", default=".")
     p.add_argument("--model", help="model for the brief interview (default: ask, recommending fable)")
-    p.add_argument("--effort", help="effort for the brief interview (default: per model)")
+    p.add_argument("--effort", help="effort for the brief interview (default: ask, recommending xhigh)")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="show what Claude Code is doing during the interview")
 
     p = sub.add_parser("init", help="install or upgrade the loop kit in a project")
     p.add_argument("project", nargs="?", default=".")
@@ -257,7 +259,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--template", action="store_true", help="copy the template instead of interviewing")
     p.add_argument("--model", help="model for the interview (default: ask, recommending fable). "
                                    "The loop's own stages keep their routing in loop/loop.json")
-    p.add_argument("--effort", help="effort for the interview (default: per model)")
+    p.add_argument("--effort", help="effort for the interview (default: ask, recommending xhigh)")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="show what Claude Code is doing: files read and written, commands run")
     p.add_argument("--chat", action="store_true",
                    help="hold the interview inside a Claude Code session instead of here")
     p.add_argument("--force", action="store_true", help="replace an existing BOOTSTRAP.md")

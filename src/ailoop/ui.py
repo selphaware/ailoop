@@ -5,14 +5,35 @@ takes its safe answer.
 """
 from __future__ import annotations
 
+import importlib
+import re
 import shutil
 import sys
 import threading
 import time
 
+try:  # line editing: arrow keys move the cursor instead of typing escape codes
+    importlib.import_module("readline")  # Linux and macOS; Windows consoles edit lines themselves
+except ImportError:
+    pass
+
+_KEY_CODES = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[O\[]?[A-Za-z]?|[\x00-\x08\x0b-\x1f\x7f]")
+_BOLD = re.compile(r"\*\*(.+?)\*\*")
+
 
 def interactive() -> bool:
     return bool(sys.stdin) and sys.stdin.isatty()
+
+
+def clean(line: str) -> str:
+    """Typed text without terminal key codes, such as an arrow key's ESC [ B."""
+    return _KEY_CODES.sub("", line)
+
+
+def render(text: str, tty: bool | None = None) -> str:
+    """Markdown **bold** as real bold in a terminal, plain text elsewhere."""
+    tty = sys.stdout.isatty() if tty is None else tty
+    return _BOLD.sub("\x1b[1m\\1\x1b[0m" if tty else "\\1", text)
 
 
 def say(text: str = "") -> None:
@@ -34,7 +55,7 @@ def ask(question: str, choices: str = "Yn", eof: str = "q") -> str:
     allowed = choices.lower()
     while True:
         try:
-            raw = input(f"{question} [{'/'.join(choices)}] ").strip().lower()
+            raw = clean(input(f"{question} [{'/'.join(choices)}] ")).strip().lower()
         except EOFError:
             say()
             return eof
@@ -52,7 +73,7 @@ def choose(question: str, options: list[str], default: int = 1) -> int:
         say(f"  {number}) {text}")
     while True:
         try:
-            raw = input(f"Choice [{default}]: ").strip()
+            raw = clean(input(f"Choice [{default}]: ")).strip()
         except EOFError:
             say()
             return default - 1
@@ -71,13 +92,22 @@ def read_answer(prompt: str = "> ") -> str | None:
     lines: list[str] = []
     while True:
         try:
-            line = input(prompt if not lines else "  ")
+            line = clean(input(prompt if not lines else "  "))
         except EOFError:
             say()
             return "\n".join(lines) if lines else None
         if not line.strip():
             return "\n".join(lines)
         lines.append(line)
+
+
+def read_line(prompt: str) -> str:
+    """One line of text; empty at the end of input."""
+    try:
+        return clean(input(prompt)).strip()
+    except EOFError:
+        say()
+        return ""
 
 
 class Waiting:

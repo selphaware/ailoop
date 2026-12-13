@@ -141,3 +141,37 @@ def test_the_placeholder_for_the_live_fire_test_is_a_real_code_file(run):
     kc = kit_fixtures()
     from ailoop.start import Flow
     assert Flow(prepared(run, kc)).placeholder() == "app/report.py"
+
+
+GIT_IDENTITY = {name: None for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+                                        "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")}
+
+
+def test_step_one_sets_up_git_including_who_signs_the_commits(run):
+    root = run.tmp / "proj"
+    env = run.scripted({"harness:*:*": [
+        {"result": "Done.\nBRIEF WRITTEN", "write": {"BOOTSTRAP.md": "# Brief\n"}}]})
+    answers = "\n".join([
+        "y",                                  # create a git repository
+        "Ada Lovelace", "ada@example.com",    # nobody to sign commits yet
+        "y",                                  # for all repositories
+        "n", "", "",                          # not a model; fable; xhigh
+        "",                                   # the brief is right
+        "y",                                  # commit it
+        "n",                                  # not the harness yet
+    ]) + "\n"
+    out = run.ailoop("start", root, stdin=answers, **env, **GIT_IDENTITY)
+    assert out.returncode == 0, out.stdout
+    assert out.stdout.index("Your name:") < out.stdout.index("Step 2 of 7")   # asked at the start
+    assert "Ada Lovelace" in run.gitconfig.read_text(encoding="utf-8")       # saved globally
+    author = run.git(root, "log", "-1", "--format=%an <%ae>").stdout.strip()
+    assert author == "Ada Lovelace <ada@example.com>"
+
+
+def test_an_identity_can_be_kept_to_this_repository(run):
+    root = run.tmp / "proj"
+    answers = "y\nAda Lovelace\nada@example.com\nn\n"      # ... then stop at the brief
+    out = run.ailoop("start", root, stdin=answers, **run.scripted({}), **GIT_IDENTITY)
+    assert "Saved for this repository" in out.stdout
+    assert "Ada" not in run.gitconfig.read_text(encoding="utf-8")
+    assert run.git(root, "config", "--local", "user.name").stdout.strip() == "Ada Lovelace"

@@ -42,10 +42,11 @@ class Stop(Exception):
 
 
 class Flow:
-    def __init__(self, project: Path, model: str | None = None, effort: str | None = None):
+    def __init__(self, project: Path, model: str | None = None, effort: str | None = None,
+                 verbose: bool = False):
         self.project = project
         self.python = sys.executable
-        self.model, self.effort = model, effort
+        self.model, self.effort, self.verbose = model, effort, verbose
         self.notes_file = project / "loop" / "state" / "ailoop.json"
 
     # ------------------------------------------------------------ helpers --
@@ -197,6 +198,7 @@ class Flow:
             if made.returncode != 0:
                 raise Stop(EXIT_FAILED, "git init failed:\n    " + made.stderr.strip())
             ui.say("Created a git repository.")
+        self.identity()
         if (not (self.project / "loop" / "run_loop.py").is_file()
                 or kit.installed_version(self.project) != kit.version_text()):
             bundled = claude.bundled_claude()
@@ -213,6 +215,35 @@ class Flow:
                                      "`ailoop start` again.")
         ui.say("Checks passed: interpreter, hooks, Claude Code, pytest.")
 
+    def identity(self) -> None:
+        """git signs every commit with a name and email: make sure it has them now."""
+        def setting(env_name, key):
+            return (os.environ.get(env_name) or "").strip() or \
+                self.git("config", key).stdout.strip()
+
+        name = setting("GIT_AUTHOR_NAME", "user.name")
+        email = setting("GIT_AUTHOR_EMAIL", "user.email")
+        if name and email:
+            ui.say(f"git commits will be signed as {name} <{email}>.")
+            return
+        ui.say("git signs every commit with a name and an email, and this machine has none "
+               "set yet.")
+        name = name or ui.read_line("Your name: ")
+        email = email or ui.read_line("Your email: ")
+        if not name or "@" not in email:
+            raise Stop(EXIT_OK, "git needs both. Run git config --global user.name \"Your Name\" "
+                                "and git config --global user.email you@example.com, then "
+                                "`ailoop start` again.")
+        everywhere = ui.ask("Use them for all your git repositories? (n: this one only)", "Yn",
+                            eof="n") == "y"
+        scope = ["--global"] if everywhere else []
+        for key, value in (("user.name", name), ("user.email", email)):
+            done = self.git("config", *scope, key, value)
+            if done.returncode != 0:
+                raise Stop(EXIT_FAILED, "git could not save it:\n    " + done.stderr.strip())
+        ui.say(f"Saved for {'all your repositories' if everywhere else 'this repository'}: "
+               f"{name} <{email}>.")
+
     def brief(self) -> None:
         target = self.project / "BOOTSTRAP.md"
         if target.is_file():
@@ -226,7 +257,7 @@ class Flow:
                               "yN", eof="n") == "y" else "generic"
         model, effort = interview.choose_model(self.model, self.effort)
         ok = interview.run(self.project, self.claude_cmd(), model, effort, kind, self.python,
-                           self.config().get("permission_mode", "auto"))
+                           self.config().get("permission_mode", "auto"), self.verbose)
         if not ok or not target.is_file():
             raise Stop(EXIT_OK, "No brief yet. " + STOPPED)
         self.remember(kind=kind)

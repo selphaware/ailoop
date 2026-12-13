@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
+import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -122,21 +125,84 @@ class Reply:
     needs_login: bool = False
 
 
-def _parse(raw: str) -> dict | None:
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _json(line: str):
     try:
-        data = json.loads(raw)
+        data = json.loads(_ANSI.sub("", line).strip())
         return data if isinstance(data, dict) else None
     except ValueError:
-        pass
-    for line in reversed(raw.splitlines()):
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                data = json.loads(line)
-                return data if isinstance(data, dict) else None
-            except ValueError:
+        return None
+
+
+def _parse(raw: str) -> dict | None:
+    """The run's result: a single JSON object, or the "result" event of a stream."""
+    whole = _json(raw)
+    if whole is not None:
+        return whole
+    found = None
+    for line in raw.splitlines():
+        data = _json(line) if line.strip() else None
+        if data is not None and (data.get("type") == "result" or found is None):
+            found = data
+    return found
+
+
+def describe_tool(name: str, args: dict, project: Path) -> str:
+    """One line for one of Claude Code's tool calls."""
+    def where(path) -> str:
+        try:
+            return Path(path).resolve().relative_to(project.resolve()).as_posix()
+        except (ValueError, OSError, TypeError):
+            return str(path)
+
+    def short(text, limit=110) -> str:
+        text = " ".join(str(text).split())
+        return text if len(text) <= limit else text[:limit - 3] + "..."
+
+    if name in ("Read", "Write", "Edit", "MultiEdit", "NotebookEdit"):
+        return f"{name} {where(args.get('file_path') or args.get('notebook_path') or '')}"
+    if name == "Bash":
+        return f"Bash: {short(args.get('command', ''))}"
+    if name in ("Glob", "Grep"):
+        return f"{name} {short(args.get('pattern', ''))}"
+    if name == "WebFetch":
+        return f"WebFetch {short(args.get('url', ''))}"
+    if name == "WebSearch":
+        return f"WebSearch {short(args.get('query', ''))}"
+    if name in ("Task", "Agent"):
+        return f"{name}: {short(args.get('description', ''))}"
+    if name == "TodoWrite":
+        return "TodoWrite: updating its to-do list"
+    return name
+
+
+def show_event(line: str, project: Path) -> None:
+    """Print what Claude Code is doing, from one line of its stream-json output."""
+    data = _json(line)
+    if not data:
+        return
+    content = (data.get("message") or {}).get("content") or []
+    if not isinstance(content, list):
+        return
+    if data.get("type") == "assistant":
+        calls = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
+        for block in content:
+            if not isinstance(block, dict):
                 continue
-    return None
+            if block.get("type") == "text" and calls and block.get("text", "").strip():
+                ui.say("  " + " ".join(block["text"].split())[:200])
+            elif block.get("type") == "tool_use":
+                ui.say("  - " + describe_tool(block.get("name", "?"), block.get("input") or {}, project))
+    elif data.get("type") == "user":
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error"):
+                body = block.get("content")
+                if isinstance(body, list):
+                    body = " ".join(b.get("text", "") for b in body if isinstance(b, dict))
+                first = (str(body or "").strip().splitlines() or ["(no detail)"])[0]
+                ui.say(f"      refused: {first[:160]}")
 
 
 def _needs_login(text: str) -> bool:
@@ -145,37 +211,81 @@ def _needs_login(text: str) -> bool:
 
 
 class Writer:
-    """One Claude Code session, driven a message at a time with `claude -p`."""
+    """One Claude Code session, driven a message at a time with `claude -p`.
+
+    verbose: stream Claude Code's events (--output-format stream-json, which
+    needs --verbose) and print each action as it happens. Otherwise one JSON
+    result at the end.
+    """
 
     def __init__(self, project: Path, cmd: list[str], model: str, effort: str,
-                 permission_mode: str = "auto"):
+                 permission_mode: str = "auto", verbose: bool = False):
         self.project, self.cmd = project, cmd
         self.model, self.effort, self.permission_mode = model, effort, permission_mode
+        self.verbose = verbose
         self.session: str | None = None
         self.calls = 0
         self.spent = 0.0
 
+    def argv(self) -> list[str]:
+        output = ["--output-format", "stream-json", "--verbose"] if self.verbose else \
+                 ["--output-format", "json"]
+        argv = self.cmd + ["-p", *output,
+                           "--model", self.model, "--effort", self.effort,
+                           "--permission-mode", self.permission_mode, "--permission-prompts", "none"]
+        return argv + (["--resume", self.session] if self.session else [])
+
+    def _run(self, argv, env, message):
+        """(returncode, stdout, stderr); returncode None when stopped for taking too long."""
+        if not self.verbose:
+            try:
+                proc = subprocess.run(argv, cwd=str(self.project), env=env, input=message,
+                                      text=True, encoding="utf-8", errors="replace",
+                                      capture_output=True, timeout=CALL_TIMEOUT_MIN * 60)
+            except subprocess.TimeoutExpired as exc:
+                out = exc.stdout or ""
+                return None, out.decode("utf-8", "replace") if isinstance(out, bytes) else out, ""
+            return proc.returncode, proc.stdout or "", proc.stderr or ""
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err:
+            proc = subprocess.Popen(argv, cwd=str(self.project), env=env, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=err, text=True,
+                                    encoding="utf-8", errors="replace")
+            timed_out = threading.Event()
+
+            def stop():
+                timed_out.set()
+                proc.kill()
+
+            timer = threading.Timer(CALL_TIMEOUT_MIN * 60, stop)
+            timer.start()
+            lines = []
+            try:
+                try:
+                    proc.stdin.write(message)
+                    proc.stdin.close()
+                except (BrokenPipeError, OSError):
+                    pass
+                for line in proc.stdout:
+                    lines.append(line)
+                    show_event(line, self.project)
+                proc.wait()
+            finally:
+                timer.cancel()
+            err.seek(0)
+            return (None if timed_out.is_set() else proc.returncode), "".join(lines), err.read()
+
     def send(self, message: str) -> Reply:
-        argv = self.cmd + [
-            "-p", "--output-format", "json",
-            "--model", self.model, "--effort", self.effort,
-            "--permission-mode", self.permission_mode, "--permission-prompts", "none",
-        ]
-        if self.session:
-            argv += ["--resume", self.session]
+        argv = self.argv()
         env = dict(os.environ, LOOP_STAGE="harness", LOOP_DRIVER="1", PYTHONIOENCODING="utf-8")
         for name in ("LOOP_ACCEPT", "LOOP_TASK"):
             env.pop(name, None)
         try:
-            proc = subprocess.run(argv, cwd=str(self.project), env=env, input=message, text=True,
-                                  encoding="utf-8", errors="replace", capture_output=True,
-                                  timeout=CALL_TIMEOUT_MIN * 60)
-        except subprocess.TimeoutExpired:
-            return Reply(error=f"no reply within {CALL_TIMEOUT_MIN} minutes")
+            rc, raw, err = self._run(argv, env, message)
         except OSError as exc:
             return Reply(error=f"could not start Claude Code ({argv[0]}): {exc}")
+        if rc is None:
+            return Reply(error=f"no reply within {CALL_TIMEOUT_MIN} minutes")
         self.calls += 1
-        raw, err = proc.stdout or "", proc.stderr or ""
         logs = self.project / "loop" / "state" / "logs"
         try:
             logs.mkdir(parents=True, exist_ok=True)
@@ -187,14 +297,14 @@ class Writer:
 
         data = _parse(raw)
         if data is None:
-            detail = (err or raw).strip()[-1500:] or f"Claude Code exited with code {proc.returncode}"
+            detail = (err or raw).strip()[-1500:] or f"Claude Code exited with code {rc}"
             return Reply(error=detail, needs_login=_needs_login(detail))
         cost = float(data.get("total_cost_usd") or 0.0)
         self.spent += cost
         if data.get("session_id"):
             self.session = data["session_id"]
         text = str(data.get("result") or "")
-        if data.get("is_error") or (proc.returncode != 0 and not text):
+        if data.get("is_error") or (rc != 0 and not text):
             detail = text or err.strip()[-1500:] or "Claude Code reported an error"
             return Reply(cost=cost, error=detail, needs_login=_needs_login(detail))
         if not text and "max_turns" in str(data.get("subtype", "")):
@@ -229,14 +339,14 @@ def _signature(path: Path):
 def _show(text: str) -> None:
     lines = [line for line in text.strip().splitlines() if line.strip() != DONE_MARK]
     ui.say()
-    ui.say("\n".join(lines).rstrip())
+    ui.say(ui.render("\n".join(lines).rstrip()))
 
 
 def run(project: Path, cmd: list[str], model: str, effort: str, kind: str, python: str,
-        permission_mode: str = "auto") -> bool:
+        permission_mode: str = "auto", verbose: bool = False) -> bool:
     """Hold the interview in the terminal. True once BOOTSTRAP.md is written and accepted."""
     target = project / "BOOTSTRAP.md"
-    writer = Writer(project, cmd, model, effort, permission_mode)
+    writer = Writer(project, cmd, model, effort, permission_mode, verbose)
     ui.say(f"The brief is written by {model} ({effort} effort), through Claude Code.")
     ui.say("Answer in your own words. To send, press Enter on an empty line. For a data "
            "sample or notes, save them in this folder and give the file name. "
@@ -245,8 +355,12 @@ def run(project: Path, cmd: list[str], model: str, effort: str, kind: str, pytho
     start = _signature(target)
     written = False
     while True:
-        with ui.Waiting(f"{model} is working"):
+        if verbose:
+            ui.say(f"\n{model} is working:")
             reply = writer.send(message)
+        else:
+            with ui.Waiting(f"{model} is working"):
+                reply = writer.send(message)
         if reply.needs_login:
             if offer_sign_in(cmd, project):
                 continue

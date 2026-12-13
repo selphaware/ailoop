@@ -399,3 +399,50 @@ def test_doctor_warns_when_the_project_kit_is_from_another_version(run, project)
     (project / kit.VERSION_FILE).write_text("ailoop 0.0.1\n", encoding="utf-8")
     out = run.ailoop("doctor", project, LOOP_CLAUDE_CMD=run.fake_claude())
     assert "different ailoop or kit version" in out.stdout
+
+
+# --------------------------------------------------------- verbose, and input --
+
+def test_verbose_shows_what_claude_code_is_doing(run, project):
+    record = run.tmp / "record.json"
+    out = run.ailoop("new", project, "--model", "opus", "--effort", "high", "--verbose",
+                     stdin="/quit\n", LOOP_CLAUDE_CMD=run.fake_claude(), AILOOP_TEST_RECORD=record)
+    argv = json.loads(record.read_text(encoding="utf-8"))["argv"]
+    assert "stream-json" in argv and "--verbose" in argv
+    assert "- Read loop/briefs/generic/PROJECT-INSTRUCTIONS.md" in out.stdout
+    assert "Let me read the instructions." in out.stdout
+    assert "- Write loop/policy.py" in out.stdout
+    assert "refused: BLOCKED by the harness guard" in out.stdout
+    assert "What do you want to build?" in out.stdout             # the reply itself
+
+
+def test_without_verbose_it_waits_quietly_for_one_result(run, project):
+    record = run.tmp / "record.json"
+    out = run.ailoop("new", project, "--model", "opus", "--effort", "high",
+                     stdin="/quit\n", LOOP_CLAUDE_CMD=run.fake_claude(), AILOOP_TEST_RECORD=record)
+    argv = json.loads(record.read_text(encoding="utf-8"))["argv"]
+    assert argv[argv.index("--output-format") + 1] == "json" and "--verbose" not in argv
+    assert "- Read" not in out.stdout and "What do you want to build?" in out.stdout
+
+
+def test_tool_calls_are_described_in_one_line(tmp_path):
+    say = interview.describe_tool
+    assert say("Read", {"file_path": str(tmp_path / "spec.md")}, tmp_path) == "Read spec.md"
+    assert say("Bash", {"command": "ls -la\n  loop"}, tmp_path) == "Bash: ls -la loop"
+    assert say("Grep", {"pattern": "def test_"}, tmp_path) == "Grep def test_"
+    assert say("Mystery", {}, tmp_path) == "Mystery"
+    assert len(say("Bash", {"command": "x" * 500}, tmp_path)) < 130
+
+
+def test_arrow_keys_are_not_sent_as_answers(monkeypatch):
+    from ailoop import ui
+    assert ui.clean("\x1b[B") == "" and ui.clean("yes\x1b[A") == "yes"
+    replies = iter(["\x1b[B", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
+    assert ui.read_answer() == ""          # an arrow key alone is an empty answer
+
+
+def test_bold_is_rendered_or_dropped():
+    from ailoop import ui
+    assert ui.render("**F1:** rules", tty=False) == "F1: rules"
+    assert ui.render("**F1:** rules", tty=True) == "\x1b[1mF1:\x1b[0m rules"

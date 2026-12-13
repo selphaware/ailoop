@@ -43,7 +43,11 @@ class Runner:
             "GIT_AUTHOR_NAME": "ailoop tests", "GIT_AUTHOR_EMAIL": "tests@example.com",
             "GIT_COMMITTER_NAME": "ailoop tests", "GIT_COMMITTER_EMAIL": "tests@example.com",
         })
-        env.update({k: str(v) for k, v in extra.items()})
+        for name, value in extra.items():
+            if value is None:
+                env.pop(name, None)       # None removes a variable
+            else:
+                env[name] = str(value)
         return env
 
     def fake_claude(self) -> str:
