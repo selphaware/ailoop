@@ -72,6 +72,31 @@ def installed_version(project: Path) -> str | None:
         return None
 
 
+def pinned_python(project: Path) -> str | None:
+    """The interpreter this project's hooks run with: the command of the kit's guard hook
+    in .claude/settings.json. None if the kit's hooks are not there."""
+    try:
+        data = json.loads((project / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        for group in data["hooks"]["PreToolUse"]:
+            for hook in group.get("hooks") or []:
+                if "guard.py" in " ".join(hook.get("args") or []) + hook.get("command", ""):
+                    return hook.get("command") or None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def other_environment(project: Path, python: str) -> str | None:
+    """The pinned interpreter, if it belongs to a different environment from ``python``.
+
+    Two names in one folder (bin/python and bin/python3) are the same environment.
+    """
+    pinned = pinned_python(project)
+    if pinned and Path(pinned).parent != Path(python).parent:
+        return pinned
+    return None
+
+
 def _installer():
     path = source_root() / "kit" / "install_kit.py"
     spec = importlib.util.spec_from_file_location("ailoop_install_kit", path)

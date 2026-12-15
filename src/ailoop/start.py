@@ -19,13 +19,17 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import ceiling, claude, interview, kit, ui
+from . import auth, ceiling, claude, interview, kit, notes, ui
 
 EXIT_OK, EXIT_FAILED, EXIT_STOPPED, EXIT_PROBLEM = 0, 1, 2, 3
 STOPPED = "Stopped. Run `ailoop start` again when you're ready: it carries on from here."
 JUDGE_PATHS = ("verify", "plan", "spec.md", "CLAUDE.md")
 BASELINE_PATHS = ("verify", "plan", "spec.md", "CLAUDE.md", ".claude", "loop", "tests")
 CODE_SUFFIXES = (".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".sql", ".ps1", ".sh")
+# File names that usually hold a password or a key.
+SECRET_NAME = re.compile(r"^(\.env(\..+)?|.*\.(pem|key|p12|pfx)|id_(rsa|dsa|ecdsa|ed25519)|"
+                         r"credentials.*\.json|.*secret.*\.(json|ya?ml|txt|toml|ini))$", re.I)
+NOT_SECRET = re.compile(r"\.(example|sample|template|dist)$|\.pub$", re.I)
 HOOKS_HELP = ("The hooks are not working, so nothing would hold the agents to the judge. "
               "Usual causes: a wrong interpreter path in .claude/settings.json (run "
               "`ailoop init` again from the project's venv), or a Claude Code session that was "
@@ -52,16 +56,10 @@ class Flow:
     # ------------------------------------------------------------ helpers --
 
     def notes(self) -> dict:
-        try:
-            return json.loads(self.notes_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
+        return notes.load(self.project)
 
     def remember(self, **values) -> None:
-        data = self.notes()
-        data.update(values)
-        self.notes_file.parent.mkdir(parents=True, exist_ok=True)
-        self.notes_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        notes.save(self.project, **values)
 
     def git(self, *args) -> subprocess.CompletedProcess:
         return subprocess.run(["git", *args], cwd=str(self.project), capture_output=True,
@@ -70,11 +68,16 @@ class Flow:
     def is_repo(self) -> bool:
         return self.git("rev-parse", "--is-inside-work-tree").returncode == 0
 
+    def targets(self, paths=()) -> list[str]:
+        """What a commit covers: these paths, or the whole project folder. Never more than
+        the project folder, even when it sits inside a larger repository."""
+        return [p for p in paths if (self.project / p).exists()] if paths else ["."]
+
     def changes(self, paths=()) -> list[str]:
-        existing = [p for p in paths if (self.project / p).exists()]
-        if paths and not existing:
+        targets = self.targets(paths)
+        if not targets:
             return []
-        out = self.git("status", "--porcelain", "--", *existing)
+        out = self.git("status", "--porcelain", "--", *targets)
         return [line for line in out.stdout.splitlines() if line.strip()]
 
     def driver(self, *args, capture: bool = False) -> subprocess.CompletedProcess:
@@ -90,7 +93,11 @@ class Flow:
             ui.say("    " + line)
 
     def config(self) -> dict:
-        return claude.load_loop_config(self.project)
+        try:
+            return claude.load_loop_config(self.project)
+        except (OSError, ValueError) as exc:
+            raise Stop(EXIT_PROBLEM, f"loop/loop.json can't be read ({exc}). Fix it, or delete it "
+                                     "and run `ailoop init` to get a fresh one.")
 
     def state(self) -> dict:
         try:
@@ -132,7 +139,30 @@ class Flow:
                                      "bundled`, then `ailoop start` again.")
         return cmd
 
+    def secrets(self, targets) -> list[str]:
+        """Files about to be committed for the first time whose names look like secrets."""
+        out = self.git("ls-files", "--others", "--exclude-standard", "--", *targets)
+        return [rel for rel in out.stdout.splitlines()
+                if SECRET_NAME.match(Path(rel).name) and not NOT_SECRET.search(rel)]
+
+    def keep_out(self, files: list[str]) -> None:
+        ui.say("These look like passwords or keys. A commit keeps them in git's history:")
+        for rel in files[:10]:
+            ui.say("    " + rel)
+        if ui.ask("Leave them out of git? (adds them to .gitignore)", "Yn", eof="y") != "y":
+            return
+        path = self.project / ".gitignore"
+        ends_mid_line = path.is_file() and path.read_bytes()[-1:] not in (b"", b"\n")
+        with open(path, "a", encoding="utf-8", newline="\n") as handle:    # appended, as written
+            handle.write(("\n" if ends_mid_line else "") + "".join(f"/{rel}\n" for rel in files))
+        ui.say("Added to .gitignore. Agents can still read them: keep real secrets out of "
+               "the project folder.")
+
     def commit(self, message: str, why: str, paths=(), optional: bool = False) -> None:
+        targets = self.targets(paths)
+        found = self.secrets(targets) if targets else []
+        if found:
+            self.keep_out(found)
         changed = self.changes(paths)
         if not changed:
             ui.say("Nothing new to commit.")
@@ -148,18 +178,23 @@ class Flow:
                 return
             raise Stop(EXIT_OK, "Stopped. Commit them yourself (git add -A, then git commit), "
                                 "then run `ailoop start` again.")
-        existing = [p for p in paths if (self.project / p).exists()]
         # git runs in the person's terminal: its messages, and any question it asks
         # (a signing key's passphrase, say), show as they happen.
         ui.say("Committing (git add, then git commit)...")
-        steps = (["git", "add", "-A", "--", *(existing or ["."])],
-                 ["git", "commit", "-q", "-m", message])
-        for argv in steps:
-            if subprocess.call(argv, cwd=str(self.project)) != 0:
-                raise Stop(EXIT_FAILED,
-                           f"`{' '.join(argv[:2])}` failed (see git's message above). Fix it, "
-                           "then run `ailoop start` again: it carries on from here.")
+        self.run_git(["git", "add", "-A", "--", *targets])
+        # Commit only what is under the targets, whatever else is staged in the repository.
+        tracked = [t for t in targets if self.git("ls-files", "--", t).stdout.strip()]
+        if not tracked:
+            ui.say("Nothing new to commit.")
+            return
+        self.run_git(["git", "commit", "-q", "-m", message, "--", *tracked])
         ui.say(f"Committed: {message}")
+
+    def run_git(self, argv) -> None:
+        if subprocess.call(argv, cwd=str(self.project)) != 0:
+            raise Stop(EXIT_FAILED,
+                       f"`{' '.join(argv[:2])}` failed (see git's message above). Fix it, "
+                       "then run `ailoop start` again: it carries on from here.")
 
     # --------------------------------------------------------------- flow --
 
@@ -169,6 +204,10 @@ class Flow:
                  ("Check the judge", self.check), ("Commit the judge", self.commit_judge),
                  ("Build", self.build)]
         try:
+            try:
+                ceiling.check(self.model, self.effort)
+            except ValueError as exc:
+                raise Stop(EXIT_PROBLEM, str(exc))
             for number, (title, step) in enumerate(steps, 1):
                 ui.heading(f"Step {number} of {len(steps)}: {title}")
                 step()
@@ -190,32 +229,93 @@ class Flow:
         problem = kit.interpreter_problem(self.python, sys.prefix)
         if problem:
             raise Stop(EXIT_PROBLEM, problem)
+        if not kit.in_venv() and not os.environ.get("CONDA_PREFIX"):
+            ui.say(f"WARNING: {self.python} is not a virtual environment. The hooks, the gate "
+                   "and the tests will all use it, and the agents will install packages into it.")
         self.project.mkdir(parents=True, exist_ok=True)
-        if not self.is_repo():
-            ui.say(f"{self.project} is not a git repository yet. The loop needs one: every "
-                   "stage is held to a commit you reviewed.")
-            if ui.ask("Create one here?", "Yn") != "y":
-                raise Stop(EXIT_OK, STOPPED)
-            made = self.git("init")
-            if made.returncode != 0:
-                raise Stop(EXIT_FAILED, "git init failed:\n    " + made.stderr.strip())
-            ui.say("Created a git repository.")
+        self.repository()
         self.identity()
-        if (not (self.project / "loop" / "run_loop.py").is_file()
-                or kit.installed_version(self.project) != kit.version_text()):
-            bundled = claude.bundled_claude()
-            for action in kit.install(self.project, self.python,
-                                      [str(bundled)] if bundled else None, always=False):
-                ui.say("    " + action)
-            ui.say(f"Installed the loop kit ({kit.kit_label()}).")
-        else:
-            ui.say(f"The loop kit is up to date ({kit.kit_label()}).")
+        self.install_kit()
         check = self.driver("doctor", capture=True)
         if check.returncode != 0:
             self.show(check)
             raise Stop(EXIT_PROBLEM, "The doctor found a problem (above). Fix it, then run "
                                      "`ailoop start` again.")
         ui.say("Checks passed: interpreter, hooks, Claude Code, pytest.")
+
+    def repository(self) -> None:
+        """The project folder needs a git repository, and works best with its own."""
+        own = (self.project / ".git").exists()
+        if not own and self.is_repo() and not self.notes().get("shared_repo"):
+            top = self.git("rev-parse", "--show-toplevel").stdout.strip()
+            ui.say(f"{self.project} is inside a larger git repository ({top}). The loop is "
+                   "tested with a repository of its own, which also keeps its commits apart "
+                   "from the rest of your work.")
+            if ui.ask("Give this folder its own repository? (n: use the larger one)", "Yn",
+                      eof="n") != "y":
+                self.remember(shared_repo=True)
+                ui.say("Using the larger one. ailoop's commits will include only this folder.")
+                return
+        elif own or self.is_repo():
+            return
+        else:
+            ui.say(f"{self.project} is not a git repository yet. The loop needs one: every "
+                   "stage is held to a commit you reviewed.")
+            if ui.ask("Create one here?", "Yn") != "y":
+                raise Stop(EXIT_OK, STOPPED)
+        made = self.git("init")
+        if made.returncode != 0:
+            raise Stop(EXIT_FAILED, "git init failed:\n    " + made.stderr.strip())
+        ui.say("Created a git repository.")
+
+    def install_kit(self) -> None:
+        """Install or update the kit, and re-point the project at this Python if it was
+        set up from another one (a venv that was moved or made again)."""
+        pinned = kit.other_environment(self.project, self.python)
+        moved = pinned is not None
+        if moved and Path(pinned).is_file():
+            ui.say(f"This project's hooks run with {pinned}, but ailoop is running from "
+                   f"{self.python}. The loop needs one Python for both.")
+            if ui.ask("Switch the project to this Python? (n: stop, and run ailoop from the "
+                      "other one)", "Yn", eof="n") != "y":
+                raise Stop(EXIT_OK, STOPPED)
+        elif moved:
+            ui.say(f"This project was set up with a Python that is no longer there ({pinned}). "
+                   f"Pointing it at this one: {self.python}")
+        fresh = not (self.project / "loop" / "run_loop.py").is_file()
+        if fresh or moved or kit.installed_version(self.project) != kit.version_text():
+            bundled = claude.bundled_claude()
+            actions = kit.install(self.project, self.python,
+                                  [str(bundled)] if bundled else None, always=False)
+            new = [a for a in actions if a.startswith("installed")]
+            for action in actions:
+                if action not in new:
+                    ui.say("    " + action)
+            ui.say(f"Installed the loop kit ({kit.kit_label()})"
+                   + (f": {len(new)} new file(s)." if new else "."))
+        else:
+            ui.say(f"The loop kit is up to date ({kit.kit_label()}).")
+        self.repoint()
+
+    def repoint(self) -> None:
+        """Paths that name a Python environment: Claude Code's, and the key helper's."""
+        bundled = claude.bundled_claude()
+        cmd = self.config().get("claude_cmd")
+        cmd = [cmd] if isinstance(cmd, str) else cmd
+        if (bundled and cmd and len(cmd) == 1 and not os.environ.get("LOOP_CLAUDE_CMD")
+                and Path(cmd[0]) != bundled and "_bundled" in Path(cmd[0]).parts
+                and not Path(cmd[0]).is_file()):
+            kit.set_claude_cmd(self.project, [str(bundled)])
+            ui.say(f"    loop/loop.json: Claude Code is now {bundled}")
+        try:
+            helper = auth.read_settings(self.project / auth.LOCAL_SETTINGS).get("apiKeyHelper")
+        except auth.AuthProblem:
+            helper = None
+        named = re.match(r'"([^"]+)"', helper or "")
+        if (auth.is_our_helper(helper) and named
+                and Path(named.group(1)).parent != Path(self.python).parent):
+            auth.set_helper(self.project)
+            ui.say(f"    {auth.LOCAL_SETTINGS}: the key helper now runs with this Python")
 
     def identity(self) -> None:
         """git signs every commit with a name and email: make sure it has them now."""
@@ -248,24 +348,52 @@ class Flow:
 
     def brief(self) -> None:
         target = self.project / "BOOTSTRAP.md"
+        record = interview.saved(self.project)
         if target.is_file():
             if self.judge_built():
                 ui.say("Using BOOTSTRAP.md: the judge has already been built from it.")
                 self.keep_ceiling()
                 return
             ui.say("BOOTSTRAP.md already exists.")
-            if ui.ask("Use it as it is? (n: write a new one)", "Yn", eof="y") == "y":
+            if ui.ask("Use it as it is? (n: change it, or write a new one)", "Yn", eof="y") == "y":
                 self.keep_ceiling()
                 return
-        kind = "ml" if ui.ask("Is the main output a model, a score or a statistical result?",
-                              "yN", eof="n") == "y" else "generic"
-        model, effort = interview.choose_model(self.model, self.effort)
-        self.set_ceiling(model, effort)
-        ok = interview.run(self.project, self.claude_cmd(), model, effort, kind, self.python,
-                           self.config().get("permission_mode", "auto"), self.verbose)
-        if not ok or not target.is_file():
-            raise Stop(EXIT_OK, "No brief yet. " + STOPPED)
+            if record and ui.ask("Change it in the interview that wrote it? (n: start a new "
+                                 "interview)", "Yn", eof="n") == "y":
+                self.interview(record=record)
+                return
+        elif record and not record.get("done"):
+            spent = float(record.get("spent") or 0.0)
+            ui.say(f"You have an interview under way ({record['model']}, {record['effort']} "
+                   "effort" + (f", about ${spent:.2f} of usage so far" if spent else "") + ").")
+            if ui.ask("Carry on with it? (n: start again)", "Yn", eof="y") == "y":
+                self.interview(record=record)
+                return
+        kind = interview.choose_kind(self.notes().get("kind"))
         self.remember(kind=kind)
+        model, effort = interview.choose_model(self.model, self.effort,
+                                               current=ceiling.read(self.project))
+        self.set_ceiling(model, effort)
+        self.interview(kind=kind, model=model, effort=effort)
+
+    def interview(self, record: dict | None = None, kind: str = "generic",
+                  model: str = "", effort: str = "") -> None:
+        """Hold the interview, new or carried on, until there is a brief."""
+        if record:
+            kind = record.get("kind") or self.notes().get("kind") or "generic"
+            cap = ceiling.read(self.project) or (record["model"], record["effort"])
+            # The interview runs within the ceiling, even one lowered since it began.
+            model = ceiling.lower("model", self.model or record["model"], cap)
+            effort = ceiling.lower("effort", self.effort or record["effort"], cap)
+            self.set_ceiling(*cap)
+            self.remember(kind=kind)
+        ok = interview.run(self.project, self.claude_cmd(), model, effort, kind, self.python,
+                           self.config().get("permission_mode", "auto"), self.verbose,
+                           resume=record)
+        if not ok or not (self.project / "BOOTSTRAP.md").is_file():
+            later = ("Run `ailoop start` again to carry on with the interview where you left it."
+                     if interview.saved(self.project) else STOPPED)
+            raise Stop(EXIT_OK, "No brief yet. " + later)
 
     def set_ceiling(self, model: str, effort: str) -> None:
         try:
@@ -278,20 +406,17 @@ class Flow:
         cap = ceiling.read(self.project)
         if cap and not (self.model or self.effort):
             above = ceiling.violations(self.config())
-            if not above:
-                ui.say(f"Ceiling: {cap[0]} at {cap[1]} effort (loop/loop.json).")
-                return
-            ui.say(f"The ceiling is {cap[0]} at {cap[1]} effort, but loop/loop.json has stages "
-                   "above it: " + "; ".join(above) + ".")
-            if ui.ask("Lower them to the ceiling?", "Yn", eof="n") != "y":
-                raise Stop(EXIT_OK, STOPPED)
-            self.set_ceiling(*cap)
+            if above:
+                ui.say(f"The ceiling is {cap[0]} at {cap[1]} effort, but loop/loop.json has "
+                       "stages above it: " + "; ".join(above) + ".")
+                if ui.ask("Lower them to the ceiling?", "Yn", eof="n") != "y":
+                    raise Stop(EXIT_OK, STOPPED)
+            self.set_ceiling(*cap)       # also puts back Claude Code's own limits if missing
             return
         if not cap:
             ui.say("This project has no ceiling yet: the strongest model and the highest effort "
                    "any stage may use.")
-        model, effort = interview.choose_model(self.model or (cap and cap[0]),
-                                               self.effort or (cap and cap[1]), brief=False)
+        model, effort = interview.choose_model(self.model, self.effort, brief=False, current=cap)
         self.set_ceiling(model, effort)
 
     # ------------------------------------------------------------ browser --
@@ -363,8 +488,8 @@ class Flow:
         if self.judge_built():
             ui.say("The judge exists: verify/smoke_test.py and plan/tasks.json.")
             return
-        role = self.config()["roles"]["harness"]
-        ui.say(f"Next, {role['model']} ({role.get('effort', 'high')} effort) designs the judge "
+        role = (self.config().get("roles") or {}).get("harness") or {}
+        ui.say(f"Next, {role.get('model', '?')} ({role.get('effort', '?')} effort) designs the judge "
                "from your brief: the gate, the spec, the test plan and the task plan. This is a "
                "Claude Code session. It first reports what it finds about your environment and "
                "waits for you, so answer it there. When it says it has finished, type /exit to "
@@ -372,12 +497,16 @@ class Flow:
         while True:
             if ui.ask("Start it now?", "Yn") != "y":
                 raise Stop(EXIT_OK, STOPPED)
-            self.driver("harness")
+            rc = self.driver("harness").returncode
             if self.judge_built():
                 ui.say("ailoop takes you through the checks next.")
                 return
+            if rc in (EXIT_STOPPED, EXIT_PROBLEM):
+                raise Stop(rc, "The harness session could not start (see above). Fix that, then "
+                               "run `ailoop start` again.")
             ui.say("The session ended before the judge was finished: there is no "
-                   "verify/smoke_test.py or plan/tasks.json yet.")
+                   "verify/smoke_test.py or plan/tasks.json yet. Starting it again opens a new "
+                   "session, which picks up the files the last one wrote.")
 
     def check(self) -> None:
         self.browser()          # the harness may have chosen a browser gate on its own
@@ -406,8 +535,11 @@ class Flow:
         self.show(subprocess.run([self.python, "verify/smoke_test.py", "--matrix"],
                                  cwd=str(self.project), capture_output=True, text=True,
                                  encoding="utf-8", errors="replace"))
-        ui.say("\n2. The routing. Tasks that carry a named failure should start on opus; "
-               "boilerplate should not:")
+        cfg = self.config()
+        top = (cfg.get("ladder") or ["complex"])[-1]
+        top_model = ((cfg.get("tiers") or {}).get(top) or {}).get("model", "the strongest model")
+        ui.say(f"\n2. The routing. Tasks that carry a named failure should start on the '{top}' "
+               f"tier ({top_model}); boilerplate should not:")
         self.show(self.driver("build", "--dry-run", capture=True))
         ui.say("\n3. The interface contract in spec.md. The test author writes tests from it "
                "without seeing any code: if you couldn't, neither can it. Open spec.md and read it.")
@@ -423,6 +555,9 @@ class Flow:
         self.show(result)
         if result.returncode != 0:
             ui.say("The doctor found a problem: choose c to fix it in a harness session.")
+        elif "uncommitted" in (result.stdout or ""):
+            ui.say("(The warning about uncommitted changes is expected here: the next step "
+                   "commits the judge.)")
         ui.say()
 
     def placeholder(self) -> str:
@@ -454,7 +589,9 @@ class Flow:
         placeholder = self.project / target
         existed = placeholder.exists()
         env = {k: v for k, v in os.environ.items() if not k.startswith("LOOP_")}
-        subprocess.call(self.claude_cmd(), cwd=str(self.project), env=env)
+        cap = ceiling.read(self.project)
+        subprocess.call(self.claude_cmd() + (["--model", cap[0]] if cap else []),
+                        cwd=str(self.project), env=env)
 
         after = self.judge_files()
         if after != before:
@@ -505,9 +642,16 @@ class Flow:
                "safe; run `ailoop start` again to continue.")
         if state.get("tests_written") or state.get("tasks"):
             ui.say("Part of it has run already. Finished work is not repeated.")
-        cost = (f" It can spend up to ${budget} (total_budget_usd in loop/loop.json)"
-                if budget else "") + (f"; ${spent:.2f} is spent so far" if spent else "")
-        if ui.ask(f"Start the build?{cost}.", "yN", eof="n") != "y":
+        on_plan = not auth.credential_sources(self.project)
+        if budget:
+            ui.say(f"It stops at ${budget} of estimated usage (total_budget_usd in "
+                   "loop/loop.json)" + (f"; ${spent:.2f} is used so far" if spent else "") + ". "
+                   + ("On a Claude plan that comes out of your allowance, not a bill; if the "
+                      "plan's limit is reached first the build stops, and `ailoop start` carries "
+                      "on once it resets." if on_plan else
+                      "The figure is Claude Code's estimate: a spend limit on the API key's "
+                      "workspace is the hard cap."))
+        if ui.ask("Start the build?", "yN", eof="n") != "y":
             raise Stop(EXIT_OK, STOPPED)
         self.after_go(self.driver("go").returncode)
 
@@ -523,8 +667,11 @@ class Flow:
                        "did not say SHIP, read loop/state/review.md. Fix the judge, not the output: "
                        "python loop/run_loop.py harness --open, commit, then `ailoop start` again.")
         if rc == EXIT_PROBLEM:
-            raise Stop(EXIT_PROBLEM, "The harness has a problem (see above). It is not a "
-                                     "problem with your code.")
+            raise Stop(EXIT_PROBLEM,
+                       "The loop could not carry on (see above). It is not a problem with your "
+                       "code. If Claude Code lost its sign-in or reached a usage limit, sign in "
+                       "or wait, then run `ailoop start` again: finished work is kept. "
+                       "`ailoop doctor --live` checks that Claude Code can run.")
         raise Stop(EXIT_FAILED, "The build failed (see above).")
 
     def finish(self) -> None:

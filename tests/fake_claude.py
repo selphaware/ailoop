@@ -39,6 +39,8 @@ def main() -> int:
     result = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 3,
               "result": "What do you want to build?", "session_id": "sess-1",
               "total_cost_usd": 0.1}
+    if os.environ.get("AILOOP_TEST_MODEL_USED"):     # as the real one reports what ran
+        result["modelUsage"] = {os.environ["AILOOP_TEST_MODEL_USED"]: {"costUSD": 0.1}}
     if "stream-json" not in argv:
         emit(result)
         return 0

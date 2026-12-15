@@ -182,3 +182,87 @@ def test_new_sets_the_ceiling_to_the_interviews_model(run, project):
     assert out.returncode == 0, out.stdout
     assert "Ceiling: opus at high effort" in out.stdout
     assert routing(project)["harness"] == ("opus", "high")
+
+
+# ------------------------------------------- held by Claude Code as well --
+
+def local_settings(proj) -> dict:
+    return json.loads((proj / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
+
+
+def test_claude_code_is_given_the_ceiling_too(proj):
+    said = []
+    ceiling.settle(proj, "opus", "high", said.append)
+    assert local_settings(proj) == {"availableModels": ["opus", "sonnet", "haiku"],
+                                    "maxEffortLevel": "high"}
+    assert any("That covers any helper agent a stage starts" in line for line in said)
+    assert ceiling.unenforced(proj) == []
+    said.clear()
+    ceiling.settle(proj, "opus", "high", said.append)             # nothing to change
+    assert not any("helper agent" in line for line in said)
+
+
+def test_other_local_settings_are_kept(proj):
+    path = proj / ".claude" / "settings.local.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"apiKeyHelper": "x", "availableModels": ["fable"]}), encoding="utf-8")
+    ceiling.settle(proj, "sonnet", "medium", lambda line: None)
+    assert local_settings(proj) == {"apiKeyHelper": "x", "availableModels": ["sonnet", "haiku"],
+                                    "maxEffortLevel": "medium"}
+    ceiling.settle(proj, "fable", "max", lambda line: None)       # raised: the list widens
+    assert local_settings(proj)["availableModels"] == ["fable", "opus", "sonnet", "haiku"]
+    assert local_settings(proj)["maxEffortLevel"] == "max"
+
+
+def test_with_a_cloud_provider_the_model_list_is_left_out(proj, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    path = proj / ".claude" / "settings.local.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"availableModels": ["opus"]}), encoding="utf-8")
+    ceiling.settle(proj, "opus", "high", lambda line: None)
+    assert local_settings(proj) == {"maxEffortLevel": "high"}
+    assert ceiling.unenforced(proj) == []
+
+
+def test_a_missing_limit_is_reported_and_put_back(run, project):
+    assert run.ailoop("ceiling", project, "--model", "opus", "--effort", "high").returncode == 0
+    (project / ".claude" / "settings.local.json").unlink()
+    shown = run.ailoop("ceiling", project)
+    assert shown.returncode == 1 and "Claude Code is not holding the ceiling" in shown.stdout
+    doctor = run.ailoop("doctor", project, LOOP_CLAUDE_CMD=run.fake_claude())
+    assert "WARN ceiling: opus at high effort, but Claude Code is not holding it" in doctor.stdout
+    assert run.ailoop("ceiling", project, "--model", "opus", "--effort", "high").returncode == 0
+    assert run.ailoop("ceiling", project).returncode == 0
+    doctor = run.ailoop("doctor", project, LOOP_CLAUDE_CMD=run.fake_claude())
+    assert "Claude Code holds it for helper agents" in doctor.stdout
+
+
+def test_broken_local_settings_stop_the_ceiling_with_a_reason(run, project):
+    (project / ".claude" / "settings.local.json").write_text("{not json", encoding="utf-8")
+    out = run.ailoop("ceiling", project, "--model", "opus", "--effort", "high")
+    assert out.returncode == 3 and "is not valid JSON" in out.stdout
+
+
+def test_a_model_above_the_ceiling_or_a_swapped_one_is_called_out(proj):
+    ceiling.apply(proj, "opus", "high")
+    warn = interview.model_warning
+    assert warn(proj, "opus", ()) == ""                           # nothing reported
+    assert warn(proj, "opus", ("claude-opus-5-5", "claude-haiku-5-5")) == ""
+    assert "above the ceiling (opus)" in warn(proj, "opus", ("claude-fable-5-2",))
+    assert "ran on claude-sonnet-5-5, not on opus" in warn(proj, "opus", ("claude-sonnet-5-5",))
+    assert warn(proj, "opus", ("some-gateway-name",)) == ""       # can't tell: say nothing
+
+
+def test_the_interview_says_when_claude_code_ran_another_model(run, project):
+    out = run.ailoop("new", project, "--model", "sonnet", "--effort", "high", stdin="/quit\n",
+                     LOOP_CLAUDE_CMD=run.fake_claude(), AILOOP_TEST_MODEL_USED="claude-opus-5-5")
+    assert "NOTE: Claude Code reports using claude-opus-5-5, which is above the ceiling (sonnet)" \
+        in out.stdout
+    quiet = run.ailoop("new", project, "--model", "sonnet", "--effort", "high", stdin="n\n/quit\n",
+                       LOOP_CLAUDE_CMD=run.fake_claude(), AILOOP_TEST_MODEL_USED="claude-sonnet-5-5")
+    assert "NOTE:" not in quiet.stdout
+
+
+def test_a_menu_is_never_shown_for_a_flag_that_is_wrong(run, project):
+    out = run.ailoop("new", project, "--model", "gpt-5")
+    assert out.returncode == 3 and "What effort level" not in out.stdout

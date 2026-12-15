@@ -452,3 +452,31 @@ def test_bold_is_rendered_or_dropped():
 def test_the_writer_is_told_not_to_ask_for_installs(project, terminal):
     text = interview.opening(project, "generic", sys.executable, terminal)
     assert "Don't ask the user to install anything" in text and "Playwright and Chromium" in text
+
+
+def test_new_carries_on_an_interview_that_was_stopped(run, project):
+    first = run.ailoop("new", project, "--model", "opus", "--effort", "high",
+                       stdin="A report\n\n/quit\n", **run.scripted({"harness:*:*": WRITER[:2]}))
+    assert "Run `ailoop new` again to carry on with the interview" in first.stdout
+    before = len(run.calls())
+    out = run.ailoop("new", project, stdin="y\n1. deals.csv\n\n\n",
+                     **run.scripted({"harness:*:*": WRITER[2:]}))
+    assert out.returncode == 0, out.stdout
+    assert "Which file holds the deals?" in out.stdout            # the question it was waiting on
+    (call,) = run.calls()[before:]
+    assert (call["resume"], call["model"], call["prompt"]) == ("sess-2", "opus", "1. deals.csv")
+
+
+def test_an_interview_claude_code_no_longer_has_can_be_started_again(run, project):
+    run.ailoop("new", project, "--model", "opus", "--effort", "high", stdin="A report\n\n/quit\n",
+               **run.scripted({"harness:*:*": WRITER[:2]}))
+    gone = {"raw": "", "rc": 1}                                   # nothing usable comes back
+    env = run.scripted({"harness:*:*": [gone, WRITER[0], WRITER[2]]})
+    before = len(run.calls())
+    out = run.ailoop("new", project, stdin="y\nMy answer\n\ny\nA report\n\n\n", **env)
+    # carry on; an answer; start again; the first answer again; the brief is right
+    assert "Claude Code may no longer have that interview. Start it again" in out.stdout
+    assert out.returncode == 0, out.stdout
+    resumes = [c["resume"] for c in run.calls()[before:]]
+    assert resumes[0] == "sess-2" and resumes[1] is None          # the second is a new session
+    assert "Bootstrap Writer" in run.calls()[before + 1]["prompt"]

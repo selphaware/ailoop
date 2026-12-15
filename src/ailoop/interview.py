@@ -18,7 +18,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import ceiling, kit, ui
+from . import auth, ceiling, kit, notes, ui
 
 # (model, description). The first is the recommendation. The choice is also the
 # project's ceiling: see ceiling.py.
@@ -43,27 +43,57 @@ DONE_MARK = "BRIEF WRITTEN"
 CALL_TIMEOUT_MIN = 30
 
 
-def choose_model(model: str | None = None, effort: str | None = None,
-                 brief: bool = True) -> tuple[str, str]:
+# (kind, description): which set of briefs and gate patterns the project uses.
+KIND_MENU = [
+    ("generic", "An application or a tool: a script, an API, a dashboard, a report, a data "
+                "pipeline. Its output is either right or wrong."),
+    ("ml", "A model or an analysis: a forecast, a classifier, a scoring model, a backtest. "
+           "Its results are numbers judged against a range."),
+]
+
+
+def choose_kind(current: str | None = None) -> str:
+    kinds = [kind for kind, _ in KIND_MENU]
+    default = kinds.index(current) + 1 if current in kinds else 1
+    index = ui.choose("What are you building?", [text for _, text in KIND_MENU], default=default,
+                      names=["app", "model"])
+    return kinds[index]
+
+
+def _menu(entries, current, recommended):
+    """(texts, names, default number) for a menu, defaulting to the current choice."""
+    names = [name for name, _ in entries]
+    texts = [text + (" (your current ceiling)" if name == current else "")
+             for name, text in entries]
+    default = names.index(current if current in names else recommended) + 1
+    return texts, names, default
+
+
+def choose_model(model: str | None = None, effort: str | None = None, brief: bool = True,
+                 current: tuple[str, str] | None = None) -> tuple[str, str]:
     """The model and effort: as given, or each from a menu.
 
     They write the brief (when ``brief``) and are the project's ceiling: no
-    stage uses a stronger model or a higher effort.
+    stage uses a stronger model or a higher effort. ``current`` is the ceiling
+    the project already has: Enter keeps it.
     """
+    ceiling.check(model, effort)
     if not model:
+        entries = list(MODELS)
+        if current and current[0] not in [name for name, _ in entries]:
+            entries.append((current[0], f"{current[0].capitalize()}: the smallest and cheapest."))
+        texts, names, default = _menu(entries, current and current[0], MODELS[0][0])
         question = ("Which model should write your brief? It is also the strongest model "
                     "any stage of this project will use." if brief else
                     "Which is the strongest model any stage of this project may use?")
-        index = ui.choose(question, [text for _, text in MODELS])
-        model = MODELS[index][0]
+        model = names[ui.choose(question, texts, default=default, names=names)]
     if not effort:
-        default = [name for name, _ in EFFORTS].index(DEFAULT_EFFORT) + 1
+        texts, names, default = _menu(EFFORTS, current and current[1], DEFAULT_EFFORT)
         question = (f"What effort level for {model}? It is also the highest effort any stage "
                     "will use. Higher thinks harder and costs more." if brief else
                     "What is the highest effort any stage may use? Higher thinks harder "
                     "and costs more.")
-        index = ui.choose(question, [text for _, text in EFFORTS], default=default)
-        effort = EFFORTS[index][0]
+        effort = names[ui.choose(question, texts, default=default, names=names)]
     return model, effort
 
 
@@ -156,6 +186,7 @@ class Reply:
     cost: float = 0.0
     error: str = ""
     needs_login: bool = False
+    models: tuple = ()          # the model ids Claude Code reports having used
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -342,7 +373,8 @@ class Writer:
             return Reply(cost=cost, error=detail, needs_login=_needs_login(detail))
         if not text and "max_turns" in str(data.get("subtype", "")):
             return Reply(cost=cost, error="the writer ran out of turns before replying")
-        return Reply(text=text, cost=cost)
+        used = data.get("modelUsage")
+        return Reply(text=text, cost=cost, models=tuple(used) if isinstance(used, dict) else ())
 
 
 # ------------------------------------------------------------ the interview --
@@ -375,38 +407,110 @@ def _show(text: str) -> None:
     ui.say(ui.render("\n".join(lines).rstrip()))
 
 
+NOTE = "interview"      # the key in ailoop's notes
+
+
+def saved(project: Path) -> dict | None:
+    """The interview ailoop noted for this project: its Claude Code session, the
+    model and effort, the writer's last message. None if there is none."""
+    record = notes.load(project).get(NOTE)
+    if isinstance(record, dict) and record.get("session") and record.get("model"):
+        return record
+    return None
+
+
+def model_warning(project: Path, requested: str, used) -> str:
+    """Something to say if Claude Code reports a model above the ceiling, or not the one
+    it was asked for. Empty when all is as it should be, or when it reports nothing."""
+    ranks = {name: ceiling.model_rank(name) for name in used}
+    known = {name: rank for name, rank in ranks.items() if rank is not None}
+    if not known:
+        return ""
+    cap = ceiling.read(project)
+    over = sorted(n for n, r in known.items() if cap and r > ceiling.MODELS.index(cap[0]))
+    if over:
+        return (f"NOTE: Claude Code reports using {', '.join(over)}, which is above the ceiling "
+                f"({cap[0]}). Run `ailoop doctor` to see whether the ceiling is in force.")
+    want = ceiling.model_rank(requested)
+    if want is not None and want not in known.values():
+        return (f"NOTE: this reply ran on {', '.join(sorted(known))}, not on {requested}. "
+                "Claude Code may have replaced the model: look for a warning in "
+                "loop/state/logs/ (the newest interview-*.stderr.txt).")
+    return ""
+
+
 def run(project: Path, cmd: list[str], model: str, effort: str, kind: str, python: str,
-        permission_mode: str = "auto", verbose: bool = False) -> bool:
-    """Hold the interview in the terminal. True once BOOTSTRAP.md is written and accepted."""
+        permission_mode: str = "auto", verbose: bool = False, resume: dict | None = None) -> bool:
+    """Hold the interview in the terminal. True once BOOTSTRAP.md is written and accepted.
+
+    After every reply the session is noted (see ``saved``), so an interview that
+    is stopped can be carried on: pass that note as ``resume``.
+    """
     target = project / "BOOTSTRAP.md"
+    if ui.ended:      # the questions so far were answered by default: don't spend on a guess
+        ui.say("Input ended before the interview began, so it was not started.")
+        return False
     writer = Writer(project, cmd, model, effort, permission_mode, verbose)
     ui.say(f"The brief is written by {model} ({effort} effort), through Claude Code.")
     ui.say("Answer in your own words. To send, press Enter on an empty line. For a data "
            "sample or notes, save them in this folder and give the file name. "
-           "Type /quit to stop.")
-    message = opening(project, kind, python, terminal=True)
+           "Type /quit to stop: your answers are kept, and you can carry on later.")
+    if not auth.credential_sources(project):
+        ui.say("The $ figures are Claude Code's estimate of the usage. On a Claude plan that "
+               "comes out of your allowance; it is not a bill.")
     start = _signature(target)
     written = False
+    message: str | None = opening(project, kind, python, terminal=True)
+    if resume:
+        writer.session, writer.spent = resume["session"], float(resume.get("spent") or 0.0)
+        written = bool(resume.get("written")) and target.is_file()
+        message = None
+        ui.say("\nCarrying on your interview. The writer's last message was:")
+        _show(resume.get("last") or "(ailoop did not keep it)")
+
+    def note(last: str, done: bool = False) -> None:
+        notes.save(project, **{NOTE: {
+            "session": writer.session, "model": model, "effort": effort, "kind": kind,
+            "spent": round(writer.spent, 4), "written": written, "done": done, "last": last}})
+
+    last = (resume or {}).get("last") or ""
     while True:
-        if verbose:
-            ui.say(f"\n{model} is working:")
-            reply = writer.send(message)
-        else:
-            with ui.Waiting(f"{model} is working"):
+        if message is not None:
+            if verbose:
+                ui.say(f"\n{model} is working:")
                 reply = writer.send(message)
-        if reply.needs_login:
-            if offer_sign_in(cmd, project):
-                continue
-            return False
-        if reply.error:
-            ui.say(f"\nThe writer could not reply: {reply.error}")
-            if ui.ask("Try again?", "Yn") == "y":
-                continue
-            return False
-        _show(reply.text)
-        if writer.spent:
-            ui.say(f"   (est. ${writer.spent:.2f} so far)")
-        written = written or _signature(target) != start
+            else:
+                with ui.Waiting(f"{model} is working"):
+                    reply = writer.send(message)
+            if reply.needs_login:
+                if offer_sign_in(cmd, project):
+                    continue
+                return False
+            if reply.error:
+                ui.say(f"\nThe writer could not reply: {reply.error}")
+                if resume and writer.calls <= 1 and not reply.cost:
+                    # The first message of a resumed interview failed: Claude Code may
+                    # no longer have the session (it keeps them for a limited time).
+                    if ui.ask("Claude Code may no longer have that interview. Start it again "
+                              "from the beginning? (n: try the same one again)", "yn",
+                              eof="n") == "y":
+                        writer.session, writer.spent, resume, written = None, 0.0, None, False
+                        notes.save(project, **{NOTE: None})
+                        message = opening(project, kind, python, terminal=True)
+                    continue
+                if ui.ask("Try again?", "Yn") == "y":
+                    continue
+                return False
+            _show(reply.text)
+            if writer.spent:
+                ui.say(f"   (est. ${writer.spent:.2f} so far)")
+            warning = model_warning(project, model, reply.models)
+            if warning:
+                ui.say(warning)
+            written = written or _signature(target) != start
+            last = reply.text
+            if writer.session:
+                note(last)
 
         if written:
             ui.say("\nBOOTSTRAP.md is written: read it in the project folder. Press Enter on an "
@@ -418,6 +522,8 @@ def run(project: Path, cmd: list[str], model: str, effort: str, kind: str, pytho
             if answer.strip():
                 break
             if written:
+                if writer.session:
+                    note(last, done=True)
                 return True
             ui.say("(Type your answer first, then an empty line to send it. /quit to stop.)")
         message = answer

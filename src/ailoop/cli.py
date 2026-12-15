@@ -17,7 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import __version__, auth, ceiling, claude, interview, kit, start
+from . import __version__, auth, ceiling, claude, interview, kit, start, ui
 from .kit import in_venv, interpreter_problem
 
 EXIT_OK, EXIT_FAILED, EXIT_PROBLEM = 0, 1, 3
@@ -113,9 +113,24 @@ def cmd_new(args) -> int:
     if not cmd:
         raise Problem("Claude Code was not found. Run `ailoop init --claude bundled`, or "
                       "install Claude Code and put `claude` on PATH.")
-    model, effort = interview.choose_model(args.model, args.effort)
+    record = None if args.chat else interview.saved(project)
+    if record and not target.exists() and not record.get("done") and ui.ask(
+            f"You have an interview under way ({record['model']}, {record['effort']} effort). "
+            "Carry on with it? (n: start again)", "Yn", eof="y") == "y":
+        cap = ceiling.read(project) or (record["model"], record["effort"])
+        model = ceiling.lower("model", args.model or record["model"], cap)
+        effort = ceiling.lower("effort", args.effort or record["effort"], cap)
+        kind = record.get("kind") or args.kind
+    else:
+        record, kind = None, args.kind
+        try:
+            model, effort = interview.choose_model(args.model, args.effort,
+                                                   current=ceiling.read(project))
+        except ValueError as exc:
+            raise Problem(str(exc))
+        cap = (model, effort)
     try:
-        ceiling.settle(project, model, effort)
+        ceiling.settle(project, *cap)
     except ValueError as exc:
         raise Problem(str(exc))
     before = target.stat().st_mtime_ns if target.exists() else None
@@ -123,14 +138,17 @@ def cmd_new(args) -> int:
         print(f"Starting the interview in Claude Code on {model} ({effort} effort). It ends by "
               "writing BOOTSTRAP.md; exit the session when it has.")
         try:
-            interview.run_in_chat(project, cmd, model, effort, args.kind, sys.executable)
+            interview.run_in_chat(project, cmd, model, effort, kind, sys.executable)
         except OSError as exc:
             raise Problem(f"could not start Claude Code ({cmd[0]}): {exc}")
     else:
         mode = claude.load_loop_config(project).get("permission_mode", "auto")
-        interview.run(project, cmd, model, effort, args.kind, sys.executable, mode, args.verbose)
+        interview.run(project, cmd, model, effort, kind, sys.executable, mode, args.verbose,
+                      resume=record)
     if not target.is_file() or target.stat().st_mtime_ns == before:
-        print("No BOOTSTRAP.md was written. Run `ailoop new` again, or `ailoop new --template`.")
+        print("No BOOTSTRAP.md was written. Run `ailoop new` again"
+              + (" to carry on with the interview" if interview.saved(project) else "")
+              + ", or `ailoop new --template`.")
         return EXIT_FAILED
     print("\nBOOTSTRAP.md is written. Next: commit it, then run the harness stage; "
           "or run `ailoop start` to be taken through the rest.")
@@ -144,9 +162,9 @@ def cmd_ceiling(args) -> int:
     require_kit(project)
     if args.model or args.effort:
         cap = ceiling.read(project)
-        model, effort = interview.choose_model(args.model or (cap and cap[0]),
-                                               args.effort or (cap and cap[1]), brief=False)
         try:
+            model, effort = interview.choose_model(args.model or (cap and cap[0]),
+                                                   args.effort or (cap and cap[1]), brief=False)
             ceiling.settle(project, model, effort)
         except ValueError as exc:
             raise Problem(str(exc))
@@ -163,12 +181,15 @@ def cmd_ceiling(args) -> int:
     print("Each stage, from loop/loop.json:")
     for line in ceiling.table(cfg):
         print("    " + line)
-    above = ceiling.violations(cfg)
+    above, loose = ceiling.violations(cfg), ceiling.unenforced(project)
+    fix = f"`ailoop ceiling --model {cap[0]} --effort {cap[1]}`" if cap else ""
     if above:
-        print("Above the ceiling (edited by hand?): " + "; ".join(above) + ". Run "
-              f"`ailoop ceiling --model {cap[0]} --effort {cap[1]}` to lower them again.")
-        return EXIT_FAILED
-    return EXIT_OK
+        print("Above the ceiling (edited by hand?): " + "; ".join(above) + f". Run {fix} to "
+              "lower them again.")
+    if loose:
+        print(f"Claude Code is not holding the ceiling in this folder ({auth.LOCAL_SETTINGS}: "
+              + "; ".join(loose) + f"). Run {fix} to put that back.")
+    return EXIT_FAILED if above or loose else EXIT_OK
 
 
 # -------------------------------------------------------------------- start --
@@ -241,6 +262,11 @@ def cmd_doctor(args) -> int:
     problem = interpreter_problem(sys.executable, sys.prefix)
     if problem:
         note("FAIL", problem.splitlines()[0])
+    elsewhere = kit.other_environment(project, sys.executable)
+    if elsewhere:
+        note("WARN", f"this project's hooks run with {elsewhere}, not with the Python running "
+                     f"ailoop ({sys.executable}). `ailoop start` or `ailoop init {project}` "
+                     "points the project at this one")
 
     cmd = claude.configured_cmd(project)
     if not cmd:
@@ -263,8 +289,13 @@ def cmd_doctor(args) -> int:
     if above:
         note("FAIL", f"stages above the ceiling ({cap[0]}, {cap[1]} effort): " + "; ".join(above)
              + f". Run: ailoop ceiling --model {cap[0]} --effort {cap[1]}")
+    elif cap and ceiling.unenforced(project):
+        note("WARN", f"ceiling: {cap[0]} at {cap[1]} effort, but Claude Code is not holding it "
+                     f"in this folder ({auth.LOCAL_SETTINGS}). Run: ailoop ceiling --model "
+                     f"{cap[0]} --effort {cap[1]}")
     elif cap:
-        note("ok", f"ceiling: {cap[0]} at {cap[1]} effort; every stage is within it")
+        note("ok", f"ceiling: {cap[0]} at {cap[1]} effort; every stage is within it, and "
+                   "Claude Code holds it for helper agents")
     else:
         note("ok", "no ceiling set: each stage uses the model in loop/loop.json")
 

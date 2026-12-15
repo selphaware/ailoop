@@ -6,4 +6,4 @@ This package ships a fixed copy of that kit, Claude Code itself (through
 claude-agent-sdk), and a small command line: init, new, key, doctor.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"

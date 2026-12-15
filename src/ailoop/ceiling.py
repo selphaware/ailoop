@@ -10,19 +10,36 @@ write loop/, so no stage can raise itself back above the ceiling.
 The edit keeps the file as written (its layout and every other value); only
 the values that change are rewritten, and the ceiling is recorded in the same
 file under "_ailoop_ceiling", which the driver ignores.
+
+Claude Code is told the ceiling as well, because loop.json only reaches the
+model and effort each stage is started with: an agent may name another model
+or effort for a subagent it starts. The project's .claude/settings.local.json
+(not committed; the guard locks it) gets two of Claude Code's own settings:
+
+  availableModels   the models at or below the ceiling. Covers --model, and
+                    subagents, skills and the advisor (settings reference).
+  maxEffortLevel    the ceiling's effort. A request for more runs at the cap,
+                    including a subagent's (needs Claude Code 2.1.267; the kit
+                    requires a later one).
+
+With a cloud provider (Bedrock and the like) the model list is left out:
+their model ids don't match the family names, so the list could lock out the
+project's own models.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
-from . import kit
+from . import auth, kit
 
 MODELS = ("haiku", "sonnet", "opus", "fable")          # weakest first
 EFFORTS = ("low", "medium", "high", "xhigh", "max")    # least first
 DRIVER_EFFORT = "medium"     # what the driver uses for a role with no effort set
 KEY = "_ailoop_ceiling"
+ALLOW_KEY, EFFORT_KEY = "availableModels", "maxEffortLevel"     # Claude Code's own settings
 SECTIONS = ("roles", "tiers")
 FIELDS = ("model", "effort", "advisor")
 README = ("Set by ailoop: no role or tier in this file uses a stronger model or a higher "
@@ -53,6 +70,65 @@ def check_effort(effort: str) -> str:
         raise ValueError(f"'{effort}' is not an effort level. Choose one of: "
                          + ", ".join(EFFORTS) + ".")
     return effort
+
+
+def check(model: str | None, effort: str | None) -> None:
+    """Raise ValueError for a model or effort that can't be a ceiling. None is not checked."""
+    if model:
+        family(model)
+    if effort:
+        check_effort(effort)
+
+
+def allowed(model: str) -> list[str]:
+    """The model families at or below ``model``, strongest first."""
+    return list(reversed(MODELS[:MODELS.index(family(model)) + 1]))
+
+
+def on_cloud(env=None) -> bool:
+    env = os.environ if env is None else env
+    return any(env.get(var, "").strip().lower() not in ("", "0", "false")
+               for var in auth.CLOUD_VARS)
+
+
+def wanted_settings(cap: tuple[str, str], env=None) -> dict:
+    """What .claude/settings.local.json should hold for this ceiling (None: key absent)."""
+    return {ALLOW_KEY: None if on_cloud(env) else allowed(cap[0]), EFFORT_KEY: cap[1]}
+
+
+def unenforced(project: Path, env=None) -> list[str]:
+    """Why Claude Code is not holding the project's ceiling, one line each; [] if it is."""
+    cap = read(project)
+    if cap is None:
+        return []
+    try:
+        have = auth.read_settings(project / auth.LOCAL_SETTINGS)
+    except auth.AuthProblem as exc:
+        return [str(exc)]
+    return [f"{key} is {json.dumps(have.get(key))}, not {json.dumps(value)}"
+            for key, value in wanted_settings(cap, env).items() if have.get(key) != value]
+
+
+def enforce(project: Path, cap: tuple[str, str], env=None) -> bool:
+    """Have Claude Code itself hold the ceiling in this project.
+
+    Returns True if .claude/settings.local.json changed.
+    """
+    path = project / auth.LOCAL_SETTINGS
+    try:
+        data = auth.read_settings(path)
+    except auth.AuthProblem as exc:
+        raise ValueError(str(exc))
+    before = dict(data)
+    for key, value in wanted_settings(cap, env).items():
+        if value is None:
+            data.pop(key, None)
+        else:
+            data[key] = value
+    if data == before:
+        return False
+    auth.write_settings(path, data)
+    return True
 
 
 def current(cfg: dict) -> tuple[str, str] | None:
@@ -279,4 +355,8 @@ def settle(project: Path, model: str, effort: str, say=print) -> tuple[str, str]
         say("Changed in loop/loop.json to fit it:")
         for line in describe(changes):
             say("    " + line)
+    if enforce(project, cap):
+        models = ("" if on_cloud() else "the models " + ", ".join(allowed(cap[0])) + " and ")
+        say(f"Claude Code is held to it in this folder too: {models}{cap[1]} effort at most "
+            f"({auth.LOCAL_SETTINGS}). That covers any helper agent a stage starts.")
     return cap

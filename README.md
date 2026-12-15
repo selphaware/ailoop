@@ -50,12 +50,21 @@ ailoop start
 `ailoop start` takes the project through the whole loop, one step at a time:
 
 1. **Set up**: a git repository and who signs its commits (asked once, if git
-   doesn't know), the kit, and the doctor's checks.
-2. **Write the brief**: an interview right there in the terminal. You pick the
-   model (Fable is recommended) and the effort (xhigh by default), then answer
-   its questions; Claude Code writes `BOOTSTRAP.md`. That model and effort are
-   also the project's ceiling: no later stage uses more (see The ceiling).
-3. **Commit the brief.**
+   doesn't know), the kit, and the doctor's checks. A folder inside a larger
+   repository is offered one of its own. A project set up from a virtual
+   environment that has since been moved or made again is pointed at the one
+   you are running from.
+2. **Write the brief**: an interview right there in the terminal. You say what
+   kind of thing you are building, pick the model (Fable is recommended) and
+   the effort (xhigh by default), then answer its questions; Claude Code writes
+   `BOOTSTRAP.md`. That model and effort are also the project's ceiling: no
+   later stage uses more (see The ceiling). Menus take a number or a name
+   (`opus`, `high`). A pasted answer stays in one piece even with empty lines
+   in it. If you stop part-way (`/quit`, Ctrl+C, a closed terminal), the next
+   run carries on with the same interview instead of starting again.
+3. **Commit the brief.** Every commit ailoop makes holds only the project
+   folder, and files whose names look like secrets (`.env`, `*.pem`) are
+   offered a place in `.gitignore` first.
 4. **Design the judge**: the harness stage, a Claude Code session (on Fable at
    xhigh, or your ceiling if that is lower) that builds the gate, the spec and
    the plans. You answer it there and `/exit`
@@ -70,7 +79,8 @@ ailoop start
 
 It stops at every checkpoint, and asks before anything that changes git or
 spends money. Run it again at any point: it works out where the project is
-and carries on. Each stage is still the kit's own driver, exactly as
+and carries on. When its input has run out (a script, a closed pipe) it takes
+the safe answer to every question and starts nothing that costs money. Each stage is still the kit's own driver, exactly as
 [SETUP-GUIDE.md](https://github.com/selphaware/ailoop-engineering/blob/main/SETUP-GUIDE.md)
 describes, and you can run any step by hand (see Commands).
 
@@ -85,7 +95,7 @@ slashes.
 | `claude` | Claude Code itself: the copy bundled with ailoop, run unchanged with your arguments. With the venv active, it is the Claude Code the loop uses. |
 | `ailoop init [DIR]` | Installs or upgrades the kit in a project, pins the current interpreter into the hooks, and points the driver at the bundled Claude Code. Safe to re-run. `--claude system` uses a Claude Code you installed separately (found on PATH) instead. |
 | `ailoop new [DIR]` | Just the interview that writes `BOOTSTRAP.md`, held in the terminal: you choose the model (Fable recommended) and the effort (xhigh by default), answer, and Claude Code writes the file. `--chat` holds it inside a Claude Code session instead, `--template` copies the blank template, `--kind ml` is for modelling tools, `--model` / `--effort` skip the menus, and `--verbose` shows each action Claude Code takes. The model and effort also set the ceiling, as in `ailoop start`. |
-| `ailoop ceiling [DIR]` | Shows the ceiling and each stage's model and effort. `--model` / `--effort` change it. It fails if a stage in `loop/loop.json` has been edited above the ceiling. |
+| `ailoop ceiling [DIR]` | Shows the ceiling and each stage's model and effort. `--model` / `--effort` change it. It fails if a stage in `loop/loop.json` has been edited above the ceiling, or if Claude Code's own limits are missing. |
 | `ailoop key set\|status\|clear [DIR]` | Stores your API key in the operating system's password store and points this project's Claude Code at it. `status` shows which credential Claude Code will use here. |
 | `ailoop doctor [DIR]` | Checks the installation, the Claude Code version, the credential and the ceiling, then runs the kit's own `doctor`. `--live` adds one tiny real call. |
 
@@ -113,6 +123,25 @@ raise itself. Raising the ceiling later (`ailoop ceiling`) gives back the kit's
 defaults up to the new ceiling; a value you set by hand is kept unless it is
 above it. A model name ailoop can't place (a new alias, say) is treated as
 above the ceiling.
+
+`loop/loop.json` decides what each stage starts on. An agent can also start a
+helper agent and name a model or an effort for it, which that file does not
+reach. So ailoop gives the ceiling to Claude Code as well, in the project's
+`.claude/settings.local.json` (not committed; the guard locks it), through two
+of Claude Code's own settings:
+
+- `availableModels`: the models at or below the ceiling. Claude Code applies
+  it to `--model`, to helper agents (subagents), to skills and to the advisor.
+- `maxEffortLevel`: the ceiling's effort. A request for more runs at the cap.
+
+These also apply to your own Claude Code sessions in the project folder,
+including the live-fire session in step 5. `ailoop ceiling` and `ailoop doctor`
+report it if either is missing, and `ailoop start` puts them back. With a
+cloud provider (Bedrock, Google Cloud, Foundry) the model list is left out,
+because provider model ids don't match the family names; the effort cap still
+applies. During the interview ailoop also reads which models Claude Code
+reports having used, and says so if one is above the ceiling or is not the one
+it asked for.
 
 Run `ailoop` from the project's own virtual environment. `init` pins
 whichever Python runs it, and refuses the Microsoft Store stub and pipx.
@@ -185,6 +214,8 @@ plus:
 | `loop/briefs/` | The briefs, the interview instructions and the guides, for `ailoop new` and for the agents to read |
 | `loop/loop.json` `claude_cmd` | The bundled Claude Code's path, so the driver uses it |
 | `loop/loop.json` `_ailoop_ceiling`, and stages lowered to it | The ceiling you chose in step 2 |
+| `.claude/settings.local.json` `availableModels`, `maxEffortLevel` | The same ceiling, held by Claude Code itself (see The ceiling) |
+| `loop/state/ailoop.json` | ailoop's notes: which checks you have done, and the interview's session so it can be carried on. Not committed |
 | `loop/KIT_VERSION` | Which ailoop and which kit commit the project was set up with |
 | `.claude/settings.local.json` | The key helper, after `ailoop key set` |
 
@@ -193,23 +224,37 @@ All of these sit under paths the kit already locks against agents.
 ## What is tested, and what is not yet
 
 The tests here run the installed package against throwaway projects: install,
-re-install, the guard, the interview, key storage and the helper, credential
-reporting and doctor. One test runs `ailoop start` from an empty folder to a
-reviewed build, with real git and the kit's real driver, and the kit's
-scripted stand-in playing Claude Code at every stage. CI also runs the kit's
-own suite against the shipped copy, on Windows, macOS and Linux.
+re-install, the guard, the interview, the ceiling, key storage and the helper,
+credential reporting and doctor. Several run `ailoop start` with real git and
+the kit's real driver, with the kit's scripted stand-in playing Claude Code at
+every stage: from an empty folder to a reviewed build, an interview stopped and
+carried on, a folder inside another repository, a project whose virtual
+environment has gone. One drives the prompts through a real pseudo-terminal.
+CI also runs the kit's own suite against the shipped copy, on Windows, macOS
+and Linux.
 
 Checked on a real machine (WSL, Python 3.12, signed in with a Claude plan):
 the bundled Claude Code runs unattended (`ailoop doctor --live` passes) and
-interactively (`ailoop new` opens the interview).
+interactively; `ailoop start` steps 1 to 3 with the real Claude Code, through
+to a written and committed brief; and the Playwright and Chromium install in
+step 4.
 
 Not yet proven, so check these on your machine before you rely on them:
 
-1. The terminal interview (`ailoop new`, or step 2 of `ailoop start`) with
-   the real Claude Code. It resumes one session per answer with `--resume`.
-2. An API key through `apiKeyHelper` inside Claude Code: run
+1. Steps 4 to 7 of `ailoop start` with the real Claude Code: the harness
+   session, the live-fire test and the build.
+2. Claude Code holding the ceiling. ailoop writes `availableModels` and
+   `maxEffortLevel` as Claude Code's documentation describes; no real run has
+   confirmed them yet. To check, set a ceiling below Fable, then in the
+   project folder run `claude --model fable`: Claude Code should warn and start
+   on another model.
+3. Carrying on a stopped interview with the real Claude Code. It uses the same
+   `--resume` every answer already goes through.
+4. An API key through `apiKeyHelper` inside Claude Code: run
    `ailoop doctor --live` once after `ailoop key set`.
-3. The live-fire test in step 5, as always.
+5. Keeping a pasted answer whole in a Windows console. The check is tested on
+   Linux and macOS terminals only; where it can't tell, an empty line sends
+   the answer, as before.
 
 ## Versions
 

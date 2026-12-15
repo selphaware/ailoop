@@ -72,7 +72,7 @@ def test_from_an_empty_folder_to_a_reviewed_build(run):
     })
     answers = "\n".join([
         "y",                        # create a git repository
-        "n",                        # the output is not a model or a score
+        "1",                        # an application, not a model
         "",                         # model menu: the recommended one
         "",                         # effort menu: xhigh
         "A deal totals report", "",  # the interview's first answer
@@ -149,7 +149,7 @@ def test_the_model_chosen_for_the_brief_is_the_ceiling_for_every_stage(run):
     ]})
     answers = "\n".join([
         "y",                        # create a git repository
-        "n",                        # not a model or a score
+        "",                         # an application (the default)
         "2",                        # Opus
         "4",                        # xhigh
         "A deal totals report", "",
@@ -222,7 +222,7 @@ def test_step_one_sets_up_git_including_who_signs_the_commits(run):
         "y",                                  # create a git repository
         "Ada Lovelace", "ada@example.com",    # nobody to sign commits yet
         "y",                                  # for all repositories
-        "n", "", "",                          # not a model; fable; xhigh
+        "app", "", "",                        # an application; fable; xhigh
         "",                                   # the brief is right
         "y",                                  # commit it
         "n",                                  # not the harness yet
@@ -322,3 +322,218 @@ def test_a_failed_commit_shows_gits_own_message(run):
     assert "Committing (git add, then git commit)..." in out.stdout
     assert "pre-commit hook says no" in out.stderr                      # git's own words, live
     assert "`git commit` failed" in out.stdout
+
+
+# ------------------------------------------------- carrying on, and repairs --
+
+HALF = [{"result": "What do you want to build?"}, {"result": "1. Who uses it?"}]
+REST = [{"result": "Done.\nBRIEF WRITTEN", "write": {"BOOTSTRAP.md": "# Brief\n"}}]
+
+
+def test_an_interview_that_was_stopped_is_carried_on_not_started_again(run):
+    root = run.tmp / "proj"
+    first = run.ailoop("start", root, stdin="y\n\nopus\nhigh\nA report\n\n/quit\n",
+                       **run.scripted({"harness:*:*": HALF}))
+    assert "Run `ailoop start` again to carry on with the interview" in first.stdout
+    assert notes(root)["interview"]["session"] == "sess-2" and notes(root)["kind"] == "generic"
+
+    env, before = run.scripted({"harness:*:*": REST}), len(run.calls())
+    out = run.ailoop("start", root, stdin="y\nFinance\n\n\nn\n", **env)
+    # carry on; an answer; the brief is right; don't commit
+    assert "You have an interview under way (opus, high effort" in out.stdout
+    assert "The writer's last message was:" in out.stdout and "1. Who uses it?" in out.stdout
+    assert "What are you building?" not in out.stdout             # nothing is asked twice
+    (call,) = run.calls()[before:]
+    assert (call["resume"], call["prompt"], call["model"], call["effort"]) == \
+        ("sess-2", "Finance", "opus", "high")
+    assert (root / "BOOTSTRAP.md").is_file() and notes(root)["interview"]["done"] is True
+
+
+def test_starting_again_keeps_the_ceiling_already_chosen(run):
+    root = run.tmp / "proj"
+    run.ailoop("start", root, stdin="y\n\nopus\nhigh\n/quit\n", **run.scripted({"harness:*:*": HALF}))
+    before = len(run.calls())
+    out = run.ailoop("start", root, stdin="n\n\n\n\n/quit\n", **run.scripted({"harness:*:*": HALF}))
+    # don't carry on; then Enter at all three menus
+    assert "Opus: strong and quicker; uses less of your allowance. No stage will use Fable. " \
+           "(your current ceiling)" in out.stdout
+    assert "Ceiling: opus at high effort" in out.stdout
+    assert run.calls()[before]["model"] == "opus" and run.calls()[before]["resume"] is None
+
+
+def test_a_written_brief_can_be_changed_in_the_same_interview(run):
+    root = run.tmp / "proj"
+    run.ailoop("start", root, stdin="y\n\n\n\nA report\n\n\nn\n",
+               **run.scripted({"harness:*:*": HALF[:1] + REST}))
+    assert (root / "BOOTSTRAP.md").is_file()
+    env = run.scripted({"harness:*:*": [
+        {"result": "Weekly now.\nBRIEF WRITTEN", "write": {"BOOTSTRAP.md": "# Weekly\n"}}]})
+    before = len(run.calls())
+    out = run.ailoop("start", root, stdin="n\ny\nMake it weekly\n\n\nn\n", **env)
+    # not as it is; in the same interview; the change; it's right; don't commit
+    assert "Change it in the interview that wrote it?" in out.stdout
+    (call,) = run.calls()[before:]
+    assert call["resume"] == "sess-2" and call["prompt"] == "Make it weekly"
+    assert (root / "BOOTSTRAP.md").read_text(encoding="utf-8") == "# Weekly\n"
+
+
+def test_no_interview_is_started_when_nobody_is_there_to_answer(run):
+    out = run.ailoop("start", run.tmp / "proj", stdin="y\n", **run.scripted({"harness:*:*": HALF}))
+    assert "Input ended before the interview began" in out.stdout
+    assert run.calls() == []                                      # nothing was spent
+
+
+def test_the_flags_are_checked_before_anything_is_done(run):
+    root = run.tmp / "proj"
+    out = run.ailoop("start", root, "--model", "gpt-5", **run.scripted({}))
+    assert out.returncode == 3 and "can't tell how strong the model 'gpt-5' is" in out.stdout
+    assert "Step 1" not in out.stdout and not root.exists()
+    out = run.ailoop("start", root, "--effort", "extreme", **run.scripted({}))
+    assert out.returncode == 3 and "'extreme' is not an effort level" in out.stdout
+
+
+def test_a_folder_inside_another_repository_gets_its_own_by_default(run):
+    parent = run.tmp / "parent"
+    parent.mkdir()
+    run.git(parent, "init", "-q")
+    (parent / "other.txt").write_text("mine\n", encoding="utf-8")
+    run.git(parent, "add", "other.txt")                           # staged by the person
+    root = parent / "proj"
+    env = run.scripted({"harness:*:*": HALF[:1] + REST})
+    out = run.ailoop("start", root, stdin="y\n\n\n\nA report\n\n\ny\nn\n", **env)
+    assert "is inside a larger git repository" in out.stdout and (root / ".git").exists()
+    assert subjects(run, root) == ["ailoop: kit and brief"]
+    assert run.git(parent, "log", "--oneline").stdout == ""       # the parent has no commit
+    assert run.git(parent, "status", "--short").stdout.splitlines()[0] == "A  other.txt"
+
+
+def test_in_a_shared_repository_a_commit_holds_only_the_project_folder(run):
+    parent = run.tmp / "parent"
+    parent.mkdir()
+    run.git(parent, "init", "-q")
+    (parent / "other.txt").write_text("mine\n", encoding="utf-8")
+    run.git(parent, "add", "other.txt")
+    root = parent / "proj"
+    env = run.scripted({"harness:*:*": HALF[:1] + REST})
+    out = run.ailoop("start", root, stdin="n\n\n\n\nA report\n\n\ny\nn\n", **env)
+    assert "ailoop's commits will include only this folder" in out.stdout
+    assert not (root / ".git").exists()
+    committed = run.git(parent, "show", "--name-only", "--format=").stdout.split()
+    assert committed and all(name.startswith("proj/") for name in committed)
+    assert "A  other.txt" in run.git(parent, "status", "--short").stdout   # still only staged
+    again = run.ailoop("start", root, stdin="y\nn\n", **env)      # use the brief; not the harness
+    assert "is inside a larger git repository" not in again.stdout         # asked once
+
+
+def test_files_that_look_like_secrets_are_kept_out_of_the_commit(run):
+    kc = kit_fixtures()
+    root = prepared(run, kc, judge=False)
+    for name in (".env", "server.pem", ".env.example", "notes.txt"):
+        (root / name).write_text("x\n", encoding="utf-8")
+    out = run.ailoop("start", root, stdin="y\ny\ny\nn\n", **run.scripted({}))
+    # use the brief; leave them out; commit; not the harness
+    assert "These look like passwords or keys" in out.stdout
+    tracked = run.git(root, "ls-files").stdout.split()
+    assert ".env" not in tracked and "server.pem" not in tracked
+    assert ".env.example" in tracked and "notes.txt" in tracked
+    assert "/.env\n/server.pem\n" in (root / ".gitignore").read_text(encoding="utf-8")
+
+
+def test_a_project_set_up_from_a_python_that_is_gone_is_pointed_at_this_one(run):
+    import sys
+    kc = kit_fixtures()
+    root = prepared(run, kc, judge=False)
+    settings = root / ".claude" / "settings.json"
+    gone = str(run.tmp / "old-venv" / "bin" / "python")
+    settings.write_text(settings.read_text(encoding="utf-8").replace(
+        json.dumps(sys.executable)[1:-1], json.dumps(gone)[1:-1]), encoding="utf-8")
+    from ailoop import kit
+    assert kit.pinned_python(root) == gone
+    out = run.ailoop("start", root, stdin="y\nn\nn\n", **run.scripted({}))
+    assert "set up with a Python that is no longer there" in out.stdout
+    assert "Checks passed" in out.stdout and kit.pinned_python(root) == sys.executable
+
+
+def test_another_python_that_still_exists_is_only_replaced_on_a_yes(run):
+    import shutil
+    import sys
+    kc = kit_fixtures()
+    root = prepared(run, kc, judge=False)
+    other = run.tmp / ("python-copy.exe" if sys.platform == "win32" else "python-copy")
+    shutil.copyfile(sys.executable, other)
+    settings = root / ".claude" / "settings.json"
+    before = settings.read_text(encoding="utf-8").replace(
+        json.dumps(sys.executable)[1:-1], json.dumps(str(other))[1:-1])
+    settings.write_text(before, encoding="utf-8")
+    out = run.ailoop("start", root, stdin="n\n", **run.scripted({}))
+    assert "The loop needs one Python for both" in out.stdout and "Step 2" not in out.stdout
+    assert settings.read_text(encoding="utf-8") == before
+
+
+def test_paths_into_an_old_environment_are_repaired(run, monkeypatch, capsys):
+    import sys
+    from ailoop import auth, claude, kit
+    from ailoop.start import Flow
+    if claude.bundled_claude() is None:
+        pytest.skip("needs the bundled Claude Code")
+    monkeypatch.delenv("LOOP_CLAUDE_CMD", raising=False)
+    root = run.tmp / "proj"
+    assert run.ailoop("init", root).returncode == 0
+    kit.set_claude_cmd(root, ["/old/venv/lib/site-packages/claude_agent_sdk/_bundled/claude"])
+    auth.write_settings(root / auth.LOCAL_SETTINGS,
+                        {"apiKeyHelper": '"/old/venv/bin/python" -m ailoop.keyhelper', "keep": 1})
+    Flow(root).repoint()
+    assert claude.load_loop_config(root)["claude_cmd"] == [str(claude.bundled_claude())]
+    local = auth.read_settings(root / auth.LOCAL_SETTINGS)
+    assert local == {"apiKeyHelper": auth.helper_command(sys.executable), "keep": 1}
+    # A command the person chose (not a bundled copy that vanished) is left alone.
+    kit.set_claude_cmd(root, ["/opt/tools/claude"])
+    Flow(root).repoint()
+    assert claude.load_loop_config(root)["claude_cmd"] == ["/opt/tools/claude"]
+
+
+def test_the_review_and_the_live_fire_session_follow_the_ceiling(run):
+    kc = kit_fixtures()
+    root = prepared(run, kc)
+    assert run.ailoop("ceiling", root, "--model", "sonnet", "--effort", "medium").returncode == 0
+    env = run.scripted({":*:*": [{}]})
+    out = run.ailoop("start", root, stdin="y\ny\ny\nn\n", **env)
+    # the judge is right; open the session; both behaved; don't commit
+    assert "should start on the 'complex' tier (sonnet)" in out.stdout
+    assert "The warning about uncommitted changes is expected here" in out.stdout
+    (session,) = [c for c in run.calls() if c["stage"] == ""]
+    assert session["model"] == "sonnet" and "-p" not in session["argv"]
+
+
+def test_the_build_question_says_what_the_budget_means(run):
+    kc = kit_fixtures()
+    root = prepared(run, kc)
+    from ailoop import notes as ailoop_notes
+    from ailoop.start import Flow
+    flow = Flow(root)
+    ailoop_notes.save(root, judge_checked=flow.judge_hash())
+    plan = run.ailoop("start", root, stdin="n\n", **run.scripted({}))
+    assert "It stops at $150 of estimated usage" in plan.stdout
+    assert "On a Claude plan that comes out of your allowance, not a bill" in plan.stdout
+    key = run.ailoop("start", root, stdin="n\n", ANTHROPIC_API_KEY="sk-ant-" + "x" * 30,
+                     **run.scripted({}))
+    assert "a spend limit on the API key's workspace is the hard cap" in key.stdout
+
+
+def test_two_names_for_one_python_are_the_same_environment(run, project):
+    import sys
+    from ailoop import kit
+    here = sys.executable
+    sibling = str(run.tmp / "another-venv" / "python")
+    assert kit.pinned_python(project) == here
+    assert kit.other_environment(project, here) is None
+    twin = str(type(run.tmp)(here).with_name("python-by-another-name"))
+    assert kit.other_environment(project, twin) is None           # same folder: same venv
+    assert kit.other_environment(project, sibling) == here
+    # The person's own hooks, listed first, are not mistaken for the kit's.
+    path = project / ".claude" / "settings.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["hooks"]["PreToolUse"].insert(0, {"matcher": "Bash", "hooks": [
+        {"type": "command", "command": "/usr/bin/my-linter"}]})
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert kit.pinned_python(project) == here
