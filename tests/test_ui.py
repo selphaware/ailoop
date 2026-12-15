@@ -68,24 +68,29 @@ def test_in_a_real_terminal_a_pasted_answer_stays_whole(tmp_path):
     child = subprocess.Popen([sys.executable, "-c", code], stdin=slave, stdout=slave, stderr=slave,
                              close_fds=True, start_new_session=True)
     os.close(slave)
+    seen = b""
 
-    def read_until(marker: bytes, seconds: float = 20) -> bytes:
-        seen, deadline = b"", time.time() + seconds
-        while marker not in seen and time.time() < deadline:
-            if select.select([master], [], [], 0.2)[0]:
+    def watch(seconds: float, until=None) -> None:
+        """Read what the child prints, as a terminal does. (Left unread, the child can
+        block: on macOS, changing the terminal's mode waits for its output to be taken.)"""
+        nonlocal seen
+        deadline = time.time() + seconds
+        while time.time() < deadline and not (until and until()):
+            if select.select([master], [], [], 0.1)[0]:
                 try:
                     seen += os.read(master, 4096)
                 except OSError:
-                    break
-        return seen
+                    return
 
     try:
-        assert b"> " in read_until(b"> ")
+        watch(20, until=lambda: b"> " in seen)
+        assert b"> " in seen
         os.write(master, b"A deal totals report.\n\nIt reads deals.csv.\n")   # one paste
-        time.sleep(1.0)
+        watch(1.5)
         assert child.poll() is None, "the blank line inside the paste sent the answer early"
         os.write(master, b"\n")                                               # now send it
-        child.wait(timeout=20)
+        watch(20, until=lambda: child.poll() is not None)
+        assert child.poll() is not None, f"the answer was not sent; the terminal showed {seen!r}"
     finally:
         if child.poll() is None:
             child.kill()
