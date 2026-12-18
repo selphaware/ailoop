@@ -135,7 +135,10 @@ of Claude Code's own settings:
 - `maxEffortLevel`: the ceiling's effort. A request for more runs at the cap.
 
 These also apply to your own Claude Code sessions in the project folder,
-including the live-fire session in step 5. `ailoop ceiling` and `ailoop doctor`
+including the live-fire session in step 5. If you ask for a model above the
+ceiling there, Claude Code says it "is restricted by your organization's
+settings" and starts on one within the list: that message is about this file,
+not your account. `ailoop ceiling` and `ailoop doctor`
 report it if either is missing, and `ailoop start` puts them back. With a
 cloud provider (Bedrock, Google Cloud, Foundry) the model list is left out,
 because provider model ids don't match the family names; the effort cap still
@@ -233,6 +236,12 @@ environment has gone. One drives the prompts through a real pseudo-terminal.
 CI also runs the kit's own suite against the shipped copy, on Windows, macOS
 and Linux.
 
+The suite also runs the real, bundled Claude Code, with no sign-in and no way
+to make a model call, on all three systems. It checks that Claude Code still
+takes every flag the loop passes, answers in the shape ailoop reads, reports a
+session it no longer has in a way ailoop handles, and holds the model ceiling:
+asked for a model above it, the real Claude Code starts on one within it.
+
 Checked on a real machine (WSL, Python 3.12, signed in with a Claude plan):
 the bundled Claude Code runs unattended (`ailoop doctor --live` passes) and
 interactively; `ailoop start` steps 1 to 3 with the real Claude Code, through
@@ -242,12 +251,11 @@ step 4.
 Not yet proven, so check these on your machine before you rely on them:
 
 1. Steps 4 to 7 of `ailoop start` with the real Claude Code: the harness
-   session, the live-fire test and the build.
-2. Claude Code holding the ceiling. ailoop writes `availableModels` and
-   `maxEffortLevel` as Claude Code's documentation describes; no real run has
-   confirmed them yet. To check, set a ceiling below Fable, then in the
-   project folder run `claude --model fable`: Claude Code should warn and start
-   on another model.
+   session, the live-fire test and the build. These need model calls, which
+   the tests here never make.
+2. The effort cap (`maxEffortLevel`). Claude Code accepts the setting, but it
+   reports no effort level without a model call, so only the model list is
+   confirmed.
 3. Carrying on a stopped interview with the real Claude Code. It uses the same
    `--resume` every answer already goes through.
 4. An API key through `apiKeyHelper` inside Claude Code: run

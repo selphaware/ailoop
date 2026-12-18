@@ -300,6 +300,7 @@ def cmd_doctor(args) -> int:
         note("ok", "no ceiling set: each stage uses the model in loop/loop.json")
 
     print()
+    sys.stdout.flush()          # keep ailoop's lines above the driver's when output is piped
     run = [sys.executable, str(project / "loop" / "run_loop.py"), "doctor"]
     rc = subprocess.call(run + (["--live"] if args.live else []), cwd=str(project))
     return rc if rc else (EXIT_PROBLEM if problems else EXIT_OK)
